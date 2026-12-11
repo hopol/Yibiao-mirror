@@ -1,12 +1,12 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { dialog } = require('electron');
 const AdmZip = require('adm-zip');
 const mimeTypes = require('mime-types');
 const { formatDocumentParseError, isLibreOfficeMissingError, normalizeDocumentParseError } = require('./documentParseErrors.cjs');
 const { compactLogError, createDeveloperLogger, textMetrics } = require('../utils/developerLog.cjs');
 const { getImportedImagesDir } = require('../utils/paths.cjs');
+const { copyFileToWorkspace } = require('../utils/workspaceFile.cjs');
 
 const parserLabels = {
   local: '本地解析',
@@ -36,19 +36,16 @@ async function persistTenderSourceDocx(sourcePath, destPath) {
   const output = String(destPath || '').trim();
   if (!input || !output) return false;
   const ext = path.extname(input).toLowerCase();
-  await fs.mkdir(path.dirname(output), { recursive: true });
   if (ext === '.docx') {
-    await fs.copyFile(input, output);
+    await copyFileToWorkspace(input, output);
   } else if (ext === '.doc' || ext === '.wps') {
     const { withLegacyWordDocxFile } = await import('./doc2markdown/convert.mjs');
     await withLegacyWordDocxFile(input, async (docxPath) => {
-      await fs.copyFile(docxPath, output);
+      await copyFileToWorkspace(docxPath, output);
     });
   } else {
     return false;
   }
-  // Windows 复制会保留源文件只读属性，工作区副本统一改为可写。
-  await fs.chmod(output, 0o666);
   return true;
 }
 
@@ -123,6 +120,7 @@ async function parseLocalDocument(filePath, options = {}) {
   return convertPathToMarkdown(filePath, {
     includeImages: options.preserveImages,
     imageResolver: options.imageResolver,
+    onLegacyDocxConverted: options.onLegacyDocxConverted,
   });
 }
 
@@ -552,7 +550,12 @@ async function parseDocumentWithConfig(app, filePath, config, options = {}) {
   const provider = parser.provider;
   const preserveImages = options.preserveImages === true;
   const assets = preserveImages ? createAssetContext(app, options.assetScope || 'documents') : null;
-  const parseOptions = { preserveImages, assets, imageResolver: createImageResolver(assets) };
+  const parseOptions = {
+    preserveImages,
+    assets,
+    imageResolver: createImageResolver(assets),
+    onLegacyDocxConverted: options.onLegacyDocxConverted,
+  };
   let markdown = '';
   try {
     if (provider === 'mineru-agent-api') {
@@ -584,6 +587,8 @@ async function parseDocumentWithConfig(app, filePath, config, options = {}) {
 }
 
 function createFileService({ app, configStore } = {}) {
+  // 延迟加载 Electron dialog，避免纯 Node/utilityProcess 复用文档解析能力时受主进程模块限制。
+  const { dialog } = require('electron');
   /** 拖拽上传等场景直接给定文件路径时跳过系统选择弹窗 */
   function normalizeProvidedFilePaths(filePaths) {
     if (!Array.isArray(filePaths)) return [];
@@ -767,13 +772,14 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
 
     async selectDuplicateCheckFiles(options = {}) {
       const multiple = options?.multiple !== false;
+      const title = String(options?.title || '').trim() || (multiple ? '选择投标文件' : '选择招标文件');
       let selectedPaths = normalizeProvidedFilePaths(options?.filePaths);
       if (!multiple && selectedPaths.length > 1) {
         selectedPaths = selectedPaths.slice(0, 1);
       }
       if (!selectedPaths.length) {
         const result = await dialog.showOpenDialog({
-          title: multiple ? '选择投标文件' : '选择招标文件',
+          title,
           properties: multiple ? ['openFile', 'multiSelections'] : ['openFile'],
           filters: [
             { name: '标书文档', extensions: [...duplicateCheckSupportedExtensions].map((item) => item.slice(1)) },
