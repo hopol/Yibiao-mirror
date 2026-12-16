@@ -36,6 +36,7 @@ const PDF_TEXT_LINE_TOLERANCE = 3;
 const OFFICE_CONVERSION_TIMEOUT_MS = 180000;
 export const WPS_WORD_PROG_IDS = ['Kwps.Application', 'KWPS.Application', 'wps.Application'];
 export const MICROSOFT_WORD_PROG_IDS = ['Word.Application'];
+// 通过本机 Word/WPS COM 将旧版 .doc/.wps 转为 .docx；输出统一设 UTF-8 避免中文报错乱码，FileValidation=1 仅本次会话跳过文件验证以兼容 WPS 等生成的 .doc。
 const POWERSHELL_OFFICE_CONVERT_SCRIPT = [
   'param(',
   '  [Parameter(Mandatory=$true)][string]$ProgId,',
@@ -43,6 +44,7 @@ const POWERSHELL_OFFICE_CONVERT_SCRIPT = [
   '  [Parameter(Mandatory=$true)][string]$OutputPath',
   ')',
   '$ErrorActionPreference = "Stop"',
+  '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
   'function Release-ComObject([object]$ComObject) {',
   '  if ($null -ne $ComObject) {',
   '    try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ComObject) } catch {}',
@@ -69,6 +71,7 @@ const POWERSHELL_OFFICE_CONVERT_SCRIPT = [
   '  try { $app.Visible = $false } catch {}',
   '  try { $app.DisplayAlerts = 0 } catch {}',
   '  try { $app.AutomationSecurity = 3 } catch {}',
+  '  try { $app.FileValidation = 1 } catch {}',
   '  $doc = $app.Documents.Open($InputPath, $false, $true, $false)',
   '  Save-AsDocx $doc $OutputPath',
   '  if (!(Test-Path -LiteralPath $OutputPath)) { throw "output missing" }',
@@ -97,6 +100,7 @@ export class ConversionError extends Error {
   }
 }
 
+/** 解析正文时向招标导入方返回原始 PDF 的文字层判断。 */
 export async function convertPathToMarkdown(inputPath, options = {}) {
   const resolvedPath = path.resolve(inputPath);
   const includeImages = Boolean(options.includeImages);
@@ -111,7 +115,7 @@ export async function convertPathToMarkdown(inputPath, options = {}) {
     return convertDocxFile(resolvedPath, includeImages, imageResolver);
   }
   if (format === 'pdf') {
-    return convertPdfFile(resolvedPath, includeImages, imageResolver);
+    return convertPdfFile(resolvedPath, includeImages, imageResolver, options.onPdfTextLayer);
   }
   if (format === 'legacy_word') {
     return convertLegacyWordFile(resolvedPath, includeImages, imageResolver, onLegacyDocxConverted);
@@ -563,19 +567,57 @@ function restoreTables(markdown, placeholders) {
   return restored;
 }
 
-async function convertPdfFile(inputPath, includeImages, imageResolver) {
+const tenderPdfCMaps = {
+  cMapUrl: path.join(path.dirname(requireCjs.resolve('pdfjs-dist/package.json')), 'cmaps') + '/',
+  cMapPacked: true,
+};
+
+const PDF_TEXT_LAYER_PAGE_LIMIT = 3;
+const PDF_TEXT_LAYER_CHARACTER = /[\p{L}\p{N}]/u;
+
+/** 远程解析前逐页检查原件，前三页中出现文字或数字即停止。 */
+export async function readPdfTextLayer(inputPath) {
+  const parser = new PDFParse({ data: await readFile(inputPath), ...tenderPdfCMaps });
+  try {
+    for (let page = 1; page <= PDF_TEXT_LAYER_PAGE_LIMIT; page += 1) {
+      const { pages, total } = await parser.getText({ partial: [page] });
+      if (PDF_TEXT_LAYER_CHARACTER.test(pages[0].text)) return true;
+      if (page === total) break;
+    }
+    return false;
+  } finally {
+    await parser.destroy();
+  }
+}
+
+/** 使用安装包内的转换器生成整份 Word 原件。 */
+export async function convertTenderPdfToDocx(command, inputPath, outputPath) {
+  await runProcess(command, ['convert', '-F', 'docx', '-o', outputPath, inputPath]);
+  await assertGeneratedDocxFile(outputPath, 'MuPDF', inputPath);
+}
+
+/** 本地生成 Markdown 需要全文，文字层检测只复用前三页的文本。 */
+async function convertPdfFile(inputPath, includeImages, imageResolver, onPdfTextLayer) {
   const buffer = await readFile(inputPath);
-  const parser = new PDFParse({ data: buffer });
+  const parser = new PDFParse({ data: buffer, ...(onPdfTextLayer && tenderPdfCMaps) });
 
   try {
     const textResult = await parser.getText({ parseHyperlinks: true });
+    const hasTextLayer = onPdfTextLayer && textResult.pages.slice(0, PDF_TEXT_LAYER_PAGE_LIMIT)
+      .some((page) => PDF_TEXT_LAYER_CHARACTER.test(page.text));
+    onPdfTextLayer?.(hasTextLayer);
     const tableResult = await safePdfCall(() => parser.getTable());
     const pdfJsTableResult = await safePdfCall(() => extractPdfJsTables(buffer));
     const imageResult = includeImages ? await safePdfCall(() => parser.getImage()) : null;
     const markdown = await renderPdfMarkdown(textResult, tableResult, pdfJsTableResult, imageResult, includeImages, imageResolver);
 
     if (!hasInformativeText(markdown)) {
-      throw new ConversionError('pdf_text_layer_missing', 'PDF 未检测到可选中文字层', {
+      if (hasTextLayer) {
+        throw new ConversionError('pdf_text_insufficient', 'PDF 有文字层，但未提取到有效正文', { inputPath });
+      }
+      throw new ConversionError('pdf_text_layer_missing', onPdfTextLayer
+        ? 'PDF 未检测到有效文字层，请上传 Word 原件或文字版 PDF'
+        : 'PDF 未检测到可选中文字层', {
         inputPath,
       });
     }

@@ -256,6 +256,9 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
   ] as const).find(([, task]) => task?.status === 'running' || task?.status === 'pausing' || task?.status === 'paused');
   const isExporting = exportProgress.running;
   const generatedOutlineMode = state.outlineGenerationTask?.stats?.agent?.resume_payload?.outline_mode;
+  // 混合上传时只要有可用 Word 原件，就仍可生成商务标。
+  const businessBlockedByPdf = state.tenderFiles.some((file) => file.pdfHasTextLayer === false)
+    && !state.tenderFiles.some((file) => file.sourceDocxPath);
   const outlineModeRequiresRegeneration = Boolean(
     state.outlineData && generatedOutlineMode && generatedOutlineMode !== state.outlineMode,
   );
@@ -965,6 +968,12 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
     setState((prev) => ({ ...prev, exportTemplateScope: saved.exportTemplateScope }));
   };
 
+  // 独立保存按模板统一标题序号开关，导出时实时生效。
+  const saveGenerationUnifyHeadingNumbering = async (unifyHeadingNumbering: boolean) => {
+    const saved = await window.yibiao!.technicalPlan.saveGenerationConfig({ unifyHeadingNumbering });
+    setState((prev) => ({ ...prev, unifyHeadingNumbering: saved.unifyHeadingNumbering }));
+  };
+
   const handleExportTemplateSaved = async (template: ExportTemplateRecord) => {
     await loadExportTemplates();
     try {
@@ -1237,6 +1246,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           onActiveTabChange={setGenerationSettingsTab}
           originalPlanFile={state.originalPlanFile}
           outlineMode={state.outlineMode}
+          businessBlockedByPdf={businessBlockedByPdf}
           outlineModeRequiresRegeneration={outlineModeRequiresRegeneration}
           outlineExpansionMode={state.outlineExpansionMode || 'ai-complement'}
           outlineWordControlOptions={state.outlineWordControlOptions}
@@ -1245,6 +1255,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           globalFactsMode={state.globalFactsMode || 'fabricate'}
           exportTemplateId={state.exportTemplateId}
           exportTemplateScope={state.exportTemplateScope}
+          unifyHeadingNumbering={state.unifyHeadingNumbering}
           exportTemplates={exportTemplates}
           exportTemplatesLoading={exportTemplatesLoading}
           contentGenerationOptions={state.contentGenerationOptions}
@@ -1261,6 +1272,7 @@ function TechnicalPlanHome({ registerLeaveGuard }: TechnicalPlanHomeProps) {
           onGlobalFactsModeChange={saveGenerationGlobalFactsMode}
           onExportTemplateIdChange={saveGenerationExportTemplate}
           onExportTemplateScopeChange={saveGenerationExportTemplateScope}
+          onUnifyHeadingNumberingChange={saveGenerationUnifyHeadingNumbering}
           onCreateExportTemplate={createExportTemplate}
           onContentGenerationOptionsChange={saveContentGenerationOptions}
         />

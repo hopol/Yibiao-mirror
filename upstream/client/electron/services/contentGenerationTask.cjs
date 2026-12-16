@@ -673,7 +673,7 @@ function buildContentExpansionRepairMessages({ invalidContent, issues }, current
 4. insert 表示新增段落；anchor 写建议插入在哪个原段落之后，无法确定时写 "end"。
 5. replace 表示重写并扩写一个完整 Markdown 原文块；target_text 必须逐字复制完整待替换块，不得摘要、改写或只返回其中一句。
 6. content 只能是新增或替换后的正文片段，不要返回完整章节正文。
-7. content 不得包含章节标题、Markdown 标题、图片 Markdown、Mermaid、代码块或解释文字。
+7. content 不得包含章节标题、Markdown 标题、图片 Markdown、代码块或解释文字。
 8. insert 时 target_text 留空；replace 时 anchor 可留空，但 target_text 必须非空。
 9. 只返回 JSON，不要输出 Markdown 代码围栏或解释。`,
     },
@@ -1218,7 +1218,7 @@ function recordContentWorkflowProgress(stats, event) {
 // 展示计数来自成功结果，源码就绪只推进图片阶段的一部分。
 function contentWorkflowDetail(stats) {
   const workflow = stats.workflow_progress;
-  if (!workflow || workflow.phase !== stats.phase || ['sections-completed', 'word-completed', 'done'].includes(stats.phase)) return null;
+  if (!workflow || workflow.phase !== stats.phase || ['sections-completed', 'done'].includes(stats.phase)) return null;
   const data = workflow.steps[`${workflow.phase}/${workflow.round}/${workflow.step}`];
   const items = Object.values(data.items);
   const completed = items.filter(item => item.status === 'success').length;
@@ -1229,11 +1229,11 @@ function contentWorkflowDetail(stats) {
   const total = data.cumulative ? completed + failed + running + cancelled : Math.max(data.total || 0, items.length);
   const pending = Math.max(0, total - completed - failed - running - cancelled);
   const detail = workflow.step === 'images'
-    ? ['ai', 'html', 'mermaid'].flatMap(kind => {
+    ? ['ai', 'html', 'svg'].flatMap(kind => {
       const group = items.filter(item => item.kind === kind);
       if (!group.length) return [];
       const source = kind === 'ai' ? '' : `，源码已保存 ${group.filter(item => item.source_ready).length}`;
-      return `${({ ai: 'AI图片', html: 'HTML图片', mermaid: 'Mermaid图片' })[kind]} ${group.filter(item => item.status === 'success').length}/${group.length}${source}`;
+      return `${({ ai: 'AI图片', html: 'HTML图片', svg: 'SVG图片' })[kind]} ${group.filter(item => item.status === 'success').length}/${group.length}${source}`;
     }).join('；') : '';
   return { step: workflow.step, step_label: workflow.label, completed, total, unit: data.unit,
     failed, running, cancelled, pending, indeterminate: !data.unit && !data.done,
@@ -1242,10 +1242,10 @@ function contentWorkflowDetail(stats) {
 }
 
 // 将当前正文子阶段的计数统一为插件和 Renderer 可直接消费的进度明细。
-function buildContentPhaseProgress(contentStats, latestLog = '', progressMode = 'full') {
+function buildContentPhaseProgress(contentStats, latestLog = '', progressMode = 'full', status = '') {
   const stats = contentStats || {};
   const phase = stats.phase || 'planning';
-  const phaseLabel = CONTENT_PHASE_LABELS[phase] || '正文生成';
+  let phaseLabel = CONTENT_PHASE_LABELS[phase] || '正文生成';
   let step = phase;
   let stepLabel = latestLog || phaseLabel;
   let completed = 0;
@@ -1300,7 +1300,11 @@ function buildContentPhaseProgress(contentStats, latestLog = '', progressMode = 
     step = 'done';
   }
 
-  const workflow = contentWorkflowDetail(stats);
+  // 任务成功时不再输出进行中的副流程活动，同时保留 workflow_progress.steps 供前端统计完成配图数。
+  const workflow = status === 'success' ? null : contentWorkflowDetail(stats);
+  if (phase === 'word-completed' && workflow) {
+    phaseLabel = workflow.step?.startsWith('rule-page') ? '规则和页码编制' : '商务模版填写';
+  }
   if (phase === 'generating' && progressMode === 'html') {
     // 对应整篇任务的 18→43→65→67→70；单节任务使用同一相对分配。
     phaseProgress *= 25 / 52;
@@ -1381,7 +1385,7 @@ function withSection(sections, item, partial) {
 }
 
 // 执行正文任务；启用投标文件 AI 调整后正文会话不再续接，只能全文重新生成。
-async function runContentGenerationTask({ aiService, agentService, workspaceStore, knowledgeBaseService, templateStore, openXmlHelperService, credentialLibraryService, updateTask: updateManagedTask, checkpointTask: checkpointManagedTask, payload, taskControl, previousState, layoutDocument = readWordLayout }) {
+async function runContentGenerationTask({ aiService, agentService, workspaceStore, knowledgeBaseService, templateStore, openXmlHelperService, credentialLibraryService, updateTask: updateManagedTask, checkpointTask: checkpointManagedTask, payload, taskControl, previousState, layoutDocument = readWordLayout, diagnose }) {
   const resume = Boolean(payload.resume);
   const loadedPlan = resume ? (previousState || {}) : (workspaceStore.loadTechnicalPlan() || {});
   const continuing = resume || ['retryContentCorrection', 'retry_content_correction', 'retryFailedSections', 'retry_failed_sections'].some(field => payload[field]);
@@ -1607,7 +1611,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
     clearTimeout(progressTimer);
     progressTimer = undefined;
     const latestLog = (partial.logs || logs || []).at(-1) || '';
-    const progressDetail = buildContentPhaseProgress(contentStats, latestLog, progressMode);
+    const progressDetail = buildContentPhaseProgress(contentStats, latestLog, progressMode, partial.status);
     const calculatedProgress = buildContentOverallProgress(progressMode, progressDetail, partial.status);
     lastTaskProgress = Math.max(lastTaskProgress, calculatedProgress);
     return {
@@ -1903,6 +1907,38 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
   let businessController = null;
   let businessSettled = false;
   let businessInterrupted = false;
+  let waitingSubflow = null;
+  let lastBusinessActivity = '';
+  let lastRulePageActivity = '';
+
+  // 将商务模版副流程子阶段映射为进度说明。
+  function businessFillStepLabel(fill) {
+    return ({
+      filling: '正在填写商务模版',
+      reviewing: '等待确认商务模版字段值',
+      rendering: '正在回填商务模版 Word',
+    })[fill?.phase] || '商务模版处理中';
+  }
+
+  // 将规则和页码副流程子阶段映射为进度说明。
+  function rulePageStepLabel(rulePage) {
+    return ({
+      compiling: '正在编制规则和页码小节',
+      rendering: '正在回填规则表和页码',
+    })[rulePage?.phase] || '规则和页码处理中';
+  }
+
+  // 正文已转完 Word 且需等待副流程时，切到对应副流程活动展示并立即推送，避免界面停留在“批量转换”读秒。
+  function enterSubflowWait(kind, phaseName, label, initialActivity = '') {
+    if (businessOnly) return;
+    waitingSubflow = kind;
+    contentStats.phase = 'word-completed';
+    recordContentWorkflowProgress(contentStats, { step: `${kind}-${phaseName || 'running'}`, label });
+    if (initialActivity) {
+      contentStats.workflow_progress = { ...contentStats.workflow_progress, activity: initialActivity };
+    }
+    checkpointTask({ status: 'running', logs, stats: statsSnapshot() }, { contentGenerationRuntime: syncRuntime() });
+  }
 
   function setBusinessFill(next) {
     contentStats.business_fill = next ? { ...next } : undefined;
@@ -1943,10 +1979,30 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
     if (!businessOnly) logs = [...logs, '商务模版填写与正文生成并行启动。'];
   }
 
-  // 仅副 Agent 模式下展示副 Agent 活动；并行时由正文主流程展示进度。
+  // 仅商务模式或正文转完 Word 等待商务副流程期间推送实时活动；主流程进行时只缓存最近动作。
   function handleBusinessActivity(event = {}) {
-    if (!businessOnly || event.visible === false || !event.message) return;
+    if (event.visible === false || !event.message) return;
+    lastBusinessActivity = event.message;
+    if (businessOnly) {
+      if (!progressTimer) progressTimer = setTimeout(() => publishTaskUpdate({ status: 'running', logs: [...logs, `商务模版填写：${event.message}`], stats: statsSnapshot() }), 250);
+      return;
+    }
+    if (waitingSubflow !== 'business-fill') return;
+    contentStats.workflow_progress = { ...contentStats.workflow_progress, activity: event.message };
     if (!progressTimer) progressTimer = setTimeout(() => publishTaskUpdate({ status: 'running', logs: [...logs, `商务模版填写：${event.message}`], stats: statsSnapshot() }), 250);
+  }
+
+  // 仅商务模式或正文转完 Word 等待规则和页码期间推送实时活动；主流程进行时只缓存最近动作。
+  function handleRulePageActivity(event = {}) {
+    if (event.visible === false || !event.message) return;
+    lastRulePageActivity = event.message;
+    if (businessOnly) {
+      if (!progressTimer) progressTimer = setTimeout(() => publishTaskUpdate({ status: 'running', logs: [...logs, `规则和页码：${event.message}`], stats: statsSnapshot() }), 250);
+      return;
+    }
+    if (waitingSubflow !== 'rule-page') return;
+    contentStats.workflow_progress = { ...contentStats.workflow_progress, activity: event.message };
+    if (!progressTimer) progressTimer = setTimeout(() => publishTaskUpdate({ status: 'running', logs: [...logs, `规则和页码：${event.message}`], stats: statsSnapshot() }), 250);
   }
 
   function startBusinessFill() {
@@ -1990,6 +2046,10 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
       waitForReview,
       onState(next) {
         setBusinessFill({ ...next, status: next.phase === 'completed' ? 'success' : 'running' });
+        lastBusinessActivity = '';
+        if (waitingSubflow === 'business-fill' && next.phase !== 'completed') {
+          recordContentWorkflowProgress(contentStats, { step: `business-fill-${next.phase}`, label: businessFillStepLabel(next) });
+        }
         if (next.phase === 'reviewing') {
           logs = [...logs, `商务模版字段值已生成（已填 ${next.filled_count} 项，无法确定 ${next.unresolved.length} 项${next.blank_row_count ? `，未使用的 ${next.blank_row_count} 行已留空` : ''}），等待确认。`
             + (next.accepted_issues?.length ? `以下问题多次修复未改善，按原样保留：${next.accepted_issues.join('；')}` : '')];
@@ -2060,6 +2120,10 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
       isPauseError: isPaused,
       onState(next) {
         setRulePage({ ...next, status: next.phase === 'completed' ? 'success' : 'running' });
+        lastRulePageActivity = '';
+        if (waitingSubflow === 'rule-page' && next.phase !== 'completed') {
+          recordContentWorkflowProgress(contentStats, { step: `rule-page-${next.phase}`, label: rulePageStepLabel(next) });
+        }
         if (next.phase === 'rendering') {
           logs = [...logs, `规则和页码已编制（${next.table_count} 张表，${next.row_count} 行，无法确定 ${next.unresolved.length} 处），正在回填商务模版 Word。`];
         }
@@ -2070,6 +2134,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
           // 任务已取消时不再写入。
         }
       },
+      onActivity: handleRulePageActivity,
     }).then(() => ({ ok: true }), (error) => {
       const status = rulePageInterrupted ? 'interrupted' : isPaused(error) ? 'paused' : 'error';
       writeDeveloperLog('rule_page.error', { status, ...agentErrorDiagnostics(error) });
@@ -2080,8 +2145,12 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
 
   async function finishRulePage() {
     if (!rulePageFlow) return;
+    if (!rulePageSettled && contentRuntime.rule_page?.phase !== 'completed') {
+      enterSubflowWait('rule-page', contentRuntime.rule_page?.phase, rulePageStepLabel(contentRuntime.rule_page), lastRulePageActivity);
+    }
     const result = await rulePageFlow;
     rulePageSettled = true;
+    if (waitingSubflow === 'rule-page') waitingSubflow = null;
     if (result.ok) {
       const rulePage = contentRuntime.rule_page;
       logs = [...logs, `规则和页码编制完成：${rulePage.table_count} 张表，${rulePage.row_count} 行。`];
@@ -2111,8 +2180,12 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
   // 正文到达终点后等待副流程；暂停和失败抛出带 businessFill 标记的错误，由调用方提交最终状态。
   async function finishBusinessFill() {
     if (!businessFlow) return;
+    if (!businessSettled && contentRuntime.business_fill?.phase !== 'completed') {
+      enterSubflowWait('business-fill', contentRuntime.business_fill?.phase, businessFillStepLabel(contentRuntime.business_fill), lastBusinessActivity);
+    }
     const result = await businessFlow;
     businessSettled = true;
+    if (waitingSubflow === 'business-fill') waitingSubflow = null;
     if (result.ok) {
       const fill = contentRuntime.business_fill;
       logs = [...logs, `商务模版填写完成：已填 ${fill.filled_count} 项，人工处理 ${fill.manual_count} 项，无法确定 ${fill.unresolved.length} 项。`];
@@ -2754,6 +2827,7 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
           contentGenerationRuntime: syncRuntime(),
         }, { technicalPlanPatch: { contentGenerationSections: sections } });
       }
+      // 按失败小节粒度隔离诊断，仅允许修复当前失败小节的 HTML 文件，避免跨节回滚与 Word 检查点不一致。
       const wordSections = await convertContentSections({
         result, outputDir: contentRuntime.html_output.word_output_dir,
         openXmlHelperService, signal, completed: contentRuntime.html_output.word_sections, onActivity: handleContentActivity,
@@ -2768,6 +2842,24 @@ async function runContentGenerationTask({ aiService, agentService, workspaceStor
           logs = [...logs, `Word 已保存：${wordSections.at(-1).file}（${wordSections.length}/${result.sections.length}）。`];
           saveConvertedSections(wordSections);
         },
+        runSectionStep: diagnose?.runStep
+          ? (section, work) => diagnose.runStep({
+            title: '正文生成',
+            stage: `小节正文转 Word（${section.number} ${section.title}）`,
+            goal: `将小节「${section.number} ${section.title}」的正文 HTML 转换为正式 Word 文件`,
+            work,
+            getEditableFiles: () => {
+              const htmlPath = path.join(result.workspaceDir, section.file);
+              return fs.existsSync(htmlPath) ? [htmlPath] : [];
+            },
+            getReadOnlyPaths: () => [result.workspaceDir].filter(Boolean),
+            signal,
+            notify: (message) => {
+              logs = [...logs, message];
+              publishTaskUpdate({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() });
+            },
+          })
+          : undefined,
       });
       // 重试时复用的 Word 不触发转换回调，同样恢复其成功状态。
       saveConvertedSections(wordSections);
@@ -2947,6 +3039,7 @@ module.exports = {
   runContentGenerationTask,
   prepareContentGenerationStart,
   stripRepeatedChapterTitle,
+  buildContentPhaseProgress,
   // 规则和页码“重新编制”沿用正文任务的输入格式。
   formatBidKeyInfoForPrompt,
   formatBidAnalysisFactsForPrompt,

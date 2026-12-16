@@ -54,20 +54,17 @@ const defaultOutlineWordControlOptions = Object.freeze({
   maximumWords: 0,
   sectionWords: 0,
 });
-const defaultHtmlImageTypes = '甘特图、进度网络图、组织架构图、泳道图、RACI 职责矩阵、风险矩阵、系统架构与拓扑图、WBS 工作分解结构图、鱼骨图、柱状图、折线图、饼图';
 const defaultContentGenerationOptions = Object.freeze({
   imageQuantity: 30,
   useAiImages: true,
-  useMermaidImages: true,
   useHtmlImages: true,
-  htmlImageOptimization: false,
+  codingImageOptimization: false,
   wordCountRepair: false,
   layoutCheck: false,
   useSingleImageLayout: true,
   useImageTextLayout: true,
   useThreeImagesLayout: true,
   useFourImagesLayout: true,
-  htmlImageTypes: defaultHtmlImageTypes,
   tableRequirement: 'heavy',
 });
 
@@ -104,6 +101,7 @@ const initialState = {
   documentAdjustmentEnabled: false,
   exportTemplateId: defaultExportTemplateId,
   exportTemplateScope: 'ai-only',
+  unifyHeadingNumbering: true,
   contentGenerationOptions: { ...defaultContentGenerationOptions },
   contentGenerationSections: {},
   contentGenerationPlans: {},
@@ -369,16 +367,14 @@ function normalizeContentGenerationOptions(options) {
   return {
     imageQuantity: source.imageQuantity ?? defaultContentGenerationOptions.imageQuantity,
     useAiImages: hasOwn(source, 'useAiImages') ? Boolean(source.useAiImages) : defaultContentGenerationOptions.useAiImages,
-    useMermaidImages: hasOwn(source, 'useMermaidImages') ? Boolean(source.useMermaidImages) : defaultContentGenerationOptions.useMermaidImages,
     useHtmlImages: hasOwn(source, 'useHtmlImages') ? Boolean(source.useHtmlImages) : defaultContentGenerationOptions.useHtmlImages,
-    htmlImageOptimization: Boolean(source.htmlImageOptimization),
+    codingImageOptimization: Boolean(source.codingImageOptimization),
     wordCountRepair: Boolean(source.wordCountRepair),
     layoutCheck: Boolean(source.layoutCheck),
     useSingleImageLayout: hasOwn(source, 'useSingleImageLayout') ? Boolean(source.useSingleImageLayout) : defaultContentGenerationOptions.useSingleImageLayout,
     useImageTextLayout: hasOwn(source, 'useImageTextLayout') ? Boolean(source.useImageTextLayout) : defaultContentGenerationOptions.useImageTextLayout,
     useThreeImagesLayout: hasOwn(source, 'useThreeImagesLayout') ? Boolean(source.useThreeImagesLayout) : defaultContentGenerationOptions.useThreeImagesLayout,
     useFourImagesLayout: hasOwn(source, 'useFourImagesLayout') ? Boolean(source.useFourImagesLayout) : defaultContentGenerationOptions.useFourImagesLayout,
-    htmlImageTypes: String(source.htmlImageTypes || defaultContentGenerationOptions.htmlImageTypes),
     tableRequirement: ['none', 'light', 'moderate', 'heavy'].includes(source.tableRequirement) ? source.tableRequirement : defaultContentGenerationOptions.tableRequirement,
   };
 }
@@ -399,6 +395,7 @@ function createDefaultGenerationConfig(exportTemplateId = defaultExportTemplateI
     globalFactsMode: 'fabricate',
     exportTemplateId,
     exportTemplateScope: 'ai-only',
+    unifyHeadingNumbering: true,
     contentGenerationOptions: { ...defaultContentGenerationOptions },
   };
 }
@@ -422,6 +419,7 @@ function normalizeGenerationConfig(config) {
     globalFactsMode: normalizeGlobalFactsMode(source.globalFactsMode),
     exportTemplateId: String(source.exportTemplateId || '').trim(),
     exportTemplateScope: source.exportTemplateScope ?? defaults.exportTemplateScope,
+    unifyHeadingNumbering: source.unifyHeadingNumbering ?? defaults.unifyHeadingNumbering,
     contentGenerationOptions: normalizeContentGenerationOptions(source.contentGenerationOptions),
   };
 }
@@ -703,16 +701,14 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     db.prepare(`
       INSERT INTO technical_plan_generation_config (
         id, bid_analysis_mode, bid_section_mode, bid_section_auto_enabled, outline_mode, outline_expansion_mode,
-        minimum_words, maximum_words, section_words, global_facts_mode, export_template_id, export_template_scope,
-        use_ai_images, use_mermaid_images,
-        use_html_images, html_image_types, table_requirement, image_quantity, html_image_optimization, word_count_repair, layout_check,
+        minimum_words, maximum_words, section_words, global_facts_mode, export_template_id, export_template_scope, unify_heading_numbering,
+        use_ai_images, use_html_images, table_requirement, image_quantity, coding_image_optimization, word_count_repair, layout_check,
         use_single_image_layout, use_image_text_layout, use_three_images_layout, use_four_images_layout,
         created_at, updated_at
       ) VALUES (
         1, @bid_analysis_mode, @bid_section_mode, @bid_section_auto_enabled, @outline_mode, @outline_expansion_mode,
-        @minimum_words, @maximum_words, @section_words, @global_facts_mode, @export_template_id, @export_template_scope,
-        @use_ai_images, @use_mermaid_images,
-        @use_html_images, @html_image_types, @table_requirement, @image_quantity, @html_image_optimization, @word_count_repair, @layout_check,
+        @minimum_words, @maximum_words, @section_words, @global_facts_mode, @export_template_id, @export_template_scope, @unify_heading_numbering,
+        @use_ai_images, @use_html_images, @table_requirement, @image_quantity, @coding_image_optimization, @word_count_repair, @layout_check,
         @use_single_image_layout, @use_image_text_layout, @use_three_images_layout, @use_four_images_layout,
         @created_at, @updated_at
       )
@@ -728,13 +724,12 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       global_facts_mode: defaults.globalFactsMode,
       export_template_id: defaults.exportTemplateId,
       export_template_scope: defaults.exportTemplateScope,
+      unify_heading_numbering: toDbBool(defaults.unifyHeadingNumbering),
       use_ai_images: toDbBool(content.useAiImages),
-      use_mermaid_images: toDbBool(content.useMermaidImages),
       use_html_images: toDbBool(content.useHtmlImages),
-      html_image_types: content.htmlImageTypes,
       table_requirement: content.tableRequirement,
       image_quantity: content.imageQuantity,
-      html_image_optimization: toDbBool(content.htmlImageOptimization),
+      coding_image_optimization: toDbBool(content.codingImageOptimization),
       word_count_repair: toDbBool(content.wordCountRepair),
       layout_check: toDbBool(content.layoutCheck),
       use_single_image_layout: toDbBool(content.useSingleImageLayout),
@@ -780,14 +775,13 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       globalFactsMode: row.global_facts_mode,
       exportTemplateId: row.export_template_id,
       exportTemplateScope: row.export_template_scope,
+      unifyHeadingNumbering: fromDbBool(row.unify_heading_numbering),
       contentGenerationOptions: {
         useAiImages: fromDbBool(row.use_ai_images),
-        useMermaidImages: fromDbBool(row.use_mermaid_images),
         useHtmlImages: fromDbBool(row.use_html_images),
-        htmlImageTypes: row.html_image_types,
         tableRequirement: row.table_requirement,
         imageQuantity: row.image_quantity,
-        htmlImageOptimization: fromDbBool(row.html_image_optimization),
+        codingImageOptimization: fromDbBool(row.coding_image_optimization),
         wordCountRepair: fromDbBool(row.word_count_repair),
         layoutCheck: fromDbBool(row.layout_check),
         useSingleImageLayout: fromDbBool(row.use_single_image_layout),
@@ -816,13 +810,12 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
         global_facts_mode = @global_facts_mode,
         export_template_id = @export_template_id,
         export_template_scope = @export_template_scope,
+        unify_heading_numbering = @unify_heading_numbering,
         use_ai_images = @use_ai_images,
-        use_mermaid_images = @use_mermaid_images,
         use_html_images = @use_html_images,
-        html_image_types = @html_image_types,
         table_requirement = @table_requirement,
         image_quantity = @image_quantity,
-        html_image_optimization = @html_image_optimization,
+        coding_image_optimization = @coding_image_optimization,
         word_count_repair = @word_count_repair,
         layout_check = @layout_check,
         use_single_image_layout = @use_single_image_layout,
@@ -843,13 +836,12 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       global_facts_mode: normalized.globalFactsMode,
       export_template_id: normalized.exportTemplateId,
       export_template_scope: normalized.exportTemplateScope,
+      unify_heading_numbering: toDbBool(normalized.unifyHeadingNumbering),
       use_ai_images: toDbBool(content.useAiImages),
-      use_mermaid_images: toDbBool(content.useMermaidImages),
       use_html_images: toDbBool(content.useHtmlImages),
-      html_image_types: content.htmlImageTypes,
       table_requirement: content.tableRequirement,
       image_quantity: content.imageQuantity,
-      html_image_optimization: toDbBool(content.htmlImageOptimization),
+      coding_image_optimization: toDbBool(content.codingImageOptimization),
       word_count_repair: toDbBool(content.wordCountRepair),
       layout_check: toDbBool(content.layoutCheck),
       use_single_image_layout: toDbBool(content.useSingleImageLayout),
@@ -898,6 +890,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     }
   }
 
+  // 读取原件关联和 PDF 原始文字层状态。
   function loadTenderSourceFiles(meta = readMetaRow()) {
     const sourceFiles = safeJsonParse(meta.tender_files_json, []);
     if (Array.isArray(sourceFiles) && sourceFiles.length) {
@@ -908,6 +901,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
         markdownChars: Number(file.markdownChars || 0),
         contentHash: String(file.contentHash || ''),
         parserLabel: file.parserLabel ? String(file.parserLabel) : undefined,
+        pdfHasTextLayer: file.pdfHasTextLayer,
         sourceDocxPath: file.sourceDocxPath ? String(file.sourceDocxPath) : undefined,
         importedAt: file.importedAt ? String(file.importedAt) : undefined,
         updatedAt: file.updatedAt ? String(file.updatedAt) : meta.updated_at,
@@ -972,6 +966,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     return fs.readFileSync(filePath, 'utf-8');
   }
 
+  // 保存单份正文及其原件信息。
   function writeTenderSourceMarkdown(source, index) {
     const markdown = String(source?.file_content || '').trim();
     const fileName = source?.file_name || '招标文件';
@@ -987,6 +982,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       markdownChars: markdown.length,
       contentHash: stableHash(markdown),
       parserLabel: source?.parser_label || undefined,
+      pdfHasTextLayer: source.pdfHasTextLayer,
       sourceDocxPath: sourceDocxPath || undefined,
       importedAt: now(),
       updatedAt: now(),
@@ -2038,6 +2034,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     if (hasOwn(partial, 'outlineWordControlOptions')) generationConfigPatch.outlineWordControlOptions = partial.outlineWordControlOptions;
     if (hasOwn(partial, 'referenceKnowledgeDocumentIds')) generationConfigPatch.referenceKnowledgeDocumentIds = partial.referenceKnowledgeDocumentIds;
     if (hasOwn(partial, 'exportTemplateScope')) generationConfigPatch.exportTemplateScope = partial.exportTemplateScope;
+    if (hasOwn(partial, 'unifyHeadingNumbering')) generationConfigPatch.unifyHeadingNumbering = partial.unifyHeadingNumbering;
     if (hasOwn(partial, 'contentGenerationOptions')) generationConfigPatch.contentGenerationOptions = partial.contentGenerationOptions;
     if (hasOwn(partial, 'outlineWordControlSnapshot')) {
       metaUpdates.outline_word_control_snapshot_json = partial.outlineWordControlSnapshot === undefined || partial.outlineWordControlSnapshot === null
@@ -2156,6 +2153,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       globalFacts: loadGlobalFacts(),
       exportTemplateId: generationConfig.exportTemplateId,
       exportTemplateScope: generationConfig.exportTemplateScope,
+      unifyHeadingNumbering: generationConfig.unifyHeadingNumbering,
       contentGenerationOptions: generationConfig.contentGenerationOptions,
       contentGenerationRuntime: safeJsonParse(meta.content_generation_runtime_json, undefined),
       bidTemplateExists,
@@ -2437,6 +2435,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     }
   }
 
+  // 去重后整批预转换，成功后才取消旧任务并更新项目。
   async function importTenderDocument(filePaths, options = {}) {
     if (!fileService?.importDocument) {
       throw new Error('文件导入服务尚未初始化');
@@ -2459,6 +2458,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
         file_name: file.fileName,
         parser_label: file.parserLabel,
         content_hash: file.contentHash || stableHash(markdown),
+        pdfHasTextLayer: file.pdfHasTextLayer,
         source_docx_path: file.sourceDocxPath,
       } : null;
     }).filter(Boolean);
@@ -2494,51 +2494,66 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       };
     }
 
-    await runBeforeCommit(options.beforeCommit);
-    clearBidTemplate();
-    cleanupPendingTenderSelection();
-
+    const pdfs = addedDocuments.filter((item) => item.pdfHasTextLayer);
+    const tempDir = pdfs.length ? await fs.promises.mkdtemp(path.join(app.getPath('temp'), 'yibiao-mutool-')) : null;
     const mergedDocuments = [...existingSourceDocuments, ...addedDocuments];
-    pruneTenderOriginals([
-      ...existingSourceDocuments.map((item) => item.source_docx_path),
-      ...addedDocuments.map((item) => item.source_path),
-    ].filter(Boolean), 'import-preflight');
-    for (let index = 0; index < mergedDocuments.length; index += 1) {
-      const item = mergedDocuments[index];
-      const sourcePath = String(item.source_path || '').trim();
-      if (!sourcePath || item.source_docx_path || !fileService?.persistTenderSourceDocx) continue;
-      const sourceId = createTenderSourceId(item.file_name || '未命名文件', String(item.file_content || '').trim(), index);
-      const relativePath = path.join(tenderOriginalsDirRelativePath, `${sourceId}.docx`).replace(/\\/g, '/');
-      const destPath = resolveMarkdownPath(relativePath);
-      const managedRelativePath = getManagedTenderOriginalRelativePath(sourcePath);
-      if (managedRelativePath) {
-        item.source_docx_path = managedRelativePath;
-        tenderOriginalLogger.write('tender-original.persist.reused', { phase: 'import', source_path: sourcePath });
-        continue;
+    try {
+      for (const [index, item] of pdfs.entries()) {
+        item.convertedDocxPath = path.join(tempDir, `${index}.docx`);
+        await fileService.convertTenderPdf(item.source_path, item.convertedDocxPath);
       }
-      tenderOriginalLogger.write('tender-original.persist.started', { phase: 'import', source_path: sourcePath, dest_path: destPath });
-      try {
-        const persisted = filePathKey(sourcePath) === filePathKey(destPath)
-          ? true
-          : await fileService.persistTenderSourceDocx(sourcePath, destPath);
-        if (persisted) item.source_docx_path = relativePath;
-        tenderOriginalLogger.write('tender-original.persist.completed', { phase: 'import', source_path: sourcePath, dest_path: destPath, persisted: Boolean(persisted) });
-      } catch (error) {
-        tenderOriginalLogger.write('tender-original.persist.failed', {
-          phase: 'import',
-          source_path: sourcePath,
-          dest_path: destPath,
-          code: error?.code,
-          syscall: error?.syscall,
-          error: compactLogError(error),
-        });
-        throw new Error(`${item.file_name || '招标文件'}：无法保存 Word 原件，${error.message || error}`);
+
+      await runBeforeCommit(options.beforeCommit);
+      clearBidTemplate();
+      cleanupPendingTenderSelection();
+
+      pruneTenderOriginals([
+        ...existingSourceDocuments.map((item) => item.source_docx_path),
+        ...addedDocuments.map((item) => item.source_path),
+      ].filter(Boolean), 'import-preflight');
+      for (let index = 0; index < mergedDocuments.length; index += 1) {
+        const item = mergedDocuments[index];
+        const sourcePath = item.convertedDocxPath || String(item.source_path || '').trim();
+        if (!sourcePath || item.source_docx_path || !fileService?.persistTenderSourceDocx) continue;
+        const sourceId = createTenderSourceId(item.file_name || '未命名文件', String(item.file_content || '').trim(), index);
+        const relativePath = path.join(tenderOriginalsDirRelativePath, `${sourceId}.docx`).replace(/\\/g, '/');
+        const destPath = resolveMarkdownPath(relativePath);
+        const managedRelativePath = getManagedTenderOriginalRelativePath(sourcePath);
+        if (managedRelativePath) {
+          item.source_docx_path = managedRelativePath;
+          tenderOriginalLogger.write('tender-original.persist.reused', { phase: 'import', source_path: sourcePath });
+          continue;
+        }
+        tenderOriginalLogger.write('tender-original.persist.started', { phase: 'import', source_path: sourcePath, dest_path: destPath });
+        try {
+          const persisted = filePathKey(sourcePath) === filePathKey(destPath)
+            ? true
+            : await fileService.persistTenderSourceDocx(sourcePath, destPath);
+          if (persisted) item.source_docx_path = relativePath;
+          tenderOriginalLogger.write('tender-original.persist.completed', { phase: 'import', source_path: sourcePath, dest_path: destPath, persisted: Boolean(persisted) });
+        } catch (error) {
+          tenderOriginalLogger.write('tender-original.persist.failed', {
+            phase: 'import',
+            source_path: sourcePath,
+            dest_path: destPath,
+            code: error?.code,
+            syscall: error?.syscall,
+            error: compactLogError(error),
+          });
+          throw new Error(`${item.file_name || '招标文件'}：无法保存 Word 原件，${error.message || error}`);
+        }
       }
+    } finally {
+      if (tempDir) await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
     const markdown = combineTenderMarkdown(mergedDocuments.map((item) => item.file_content));
     const fileName = mergedDocuments.length > 1 ? `${mergedDocuments.length} 份招标文件` : mergedDocuments[0].file_name || '未命名文件';
     const parserLabel = mergedDocuments.length > 1 ? null : mergedDocuments[0].parser_label || null;
     const messageParts = [`已解析 ${addedDocuments.length} 份招标文件`];
+    const scans = addedDocuments.filter((item) => item.pdfHasTextLayer === false);
+    if (scans.length) {
+      messageParts.push(`${scans.map((item) => `《${item.file_name}》`).join('、')}未检测到有效文字层，无法提取商务模版，请上传 Word 原件或文字版 PDF`);
+    }
     if (result.fallbackToLocal === true || mergedDocuments.some((item) => item.fallback_to_local)) {
       messageParts.push('当前格式已自动使用本地解析');
     }
@@ -2555,6 +2570,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     });
   }
 
+  // 移除招标文件并保留其余来源的文字层状态。
   async function removeTenderDocument(sourceId, options = {}) {
     const targetId = String(sourceId || '');
     const existingFiles = loadTenderSourceFiles();
@@ -2595,6 +2611,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       file_content: String(readTenderSourceMarkdown(file.id) || '').trim(),
       file_name: file.fileName,
       parser_label: file.parserLabel,
+      pdfHasTextLayer: file.pdfHasTextLayer,
       source_docx_path: file.sourceDocxPath,
     })).filter((item) => item.file_content);
     const markdown = combineTenderMarkdown(sourceFiles.map((item) => item.file_content));

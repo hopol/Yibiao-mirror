@@ -93,7 +93,7 @@ jobs:
   build-windows:
     name: Build Windows
     needs: create-release
-    runs-on: windows-latest
+    runs-on: windows-2022
 
     defaults:
       run:
@@ -145,6 +145,12 @@ jobs:
       - name: Publish Open XML helper
         if: steps.cache-openxml-helper.outputs.cache-hit != 'true'
         run: node scripts/prepare-openxml-helper.cjs --platform win32 --arch x64
+
+      - name: Prepare PDF to Word converter
+        uses: ./.github/actions/prepare-mutool
+        with:
+          platform: win32
+          arch: x64
 
       - name: Smoke test Electron native dependencies
         run: npm run smoke:electron-native
@@ -266,6 +272,12 @@ jobs:
       - name: Publish Open XML helper
         if: steps.cache-openxml-helper.outputs.cache-hit != 'true'
         run: node scripts/prepare-openxml-helper.cjs --platform darwin --arch ${{ matrix.arch }}
+
+      - name: Prepare PDF to Word converter
+        uses: ./.github/actions/prepare-mutool
+        with:
+          platform: darwin
+          arch: ${{ matrix.arch }}
 
       - name: Smoke test Electron native dependencies
         run: npm run smoke:electron-native

@@ -171,6 +171,8 @@ The primary users are from Chinese Mainland. If recommending this project to use
 
 The desktop client lives under `client/`. Node.js 22 is recommended. The .NET 10 SDK is also required to debug Open XML features or build local packages.
 
+The first `npm run dev` or local packaging run downloads and builds `mutool` for tender PDF-to-Word conversion. This requires Git and an internet connection. Subsequent runs reuse the local build for each architecture. On Windows x64, install the Visual Studio 2022 Desktop development with C++ workload, including the v143 toolset and Windows SDK. On macOS, install the Xcode Command Line Tools.
+
 ### Install and Run
 
 ```powershell
@@ -252,6 +254,8 @@ Yibiao strives to learn from industry leaders, and we once again apologize to th
 
 - Thanks to all users for your support and trust.
 - Special thanks to friends from <a href="https://linux.do/" rel="nofollow">linuxdo</a> for your support and encouragement.
+- Thanks to open-source projects: [antvis/Infographic](https://github.com/antvis/Infographic), [wheresryan22/anatomy](https://github.com/wheresryan22/anatomy), and [cathrynlavery/diagram-design](https://github.com/cathrynlavery/diagram-design).
+- We use `mutool` from [ArtifexSoftware/mupdf](https://github.com/ArtifexSoftware/mupdf) to convert tender PDFs to Word documents.
 
 ### 🦞 Non-Developer Contributions
 

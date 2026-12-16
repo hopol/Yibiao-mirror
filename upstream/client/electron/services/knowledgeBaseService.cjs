@@ -1062,7 +1062,7 @@ function createReport({ blocks, filteredBlocks, candidateItems, finalItems, matc
   };
 }
 
-function createKnowledgeBaseService({ app, aiService, configStore, knowledgeBaseStore }) {
+function createKnowledgeBaseService({ app, aiService, agentService, configStore, knowledgeBaseStore }) {
   const baseDir = getKnowledgeBaseDir(app);
   const activePreparations = new Set();
   const activeMatches = new Set();
@@ -1156,10 +1156,30 @@ function createKnowledgeBaseService({ app, aiService, configStore, knowledgeBase
       && Array.isArray(value.recovery_attempts));
   }
 
-  async function runDocumentStep(documentId, stepKey, worker) {
+  // 执行单个文档处理步骤；仅当步骤显式声明 editableMarkdown 时才开放 content.md 给诊断修改。
+  async function runDocumentStep(documentId, stepKey, worker, { editableMarkdown = false } = {}) {
     knowledgeBaseStore.saveDocumentStep(documentId, stepKey, { status: 'running' });
     try {
-      const result = await worker();
+      const result = typeof agentService?.runStepWithDiagnosis === 'function'
+        ? await agentService.runStepWithDiagnosis({
+          title: '知识库文档处理',
+          stage: stepKey,
+          goal: `完成知识库文档的步骤「${stepKey}」`,
+          work: () => worker(),
+          getEditableFiles: () => {
+            if (!editableMarkdown) return [];
+            const doc = knowledgeBaseStore.getDocument(documentId);
+            const mdPath = doc?.markdown_path ? fromRelative(baseDir, doc.markdown_path) : '';
+            return mdPath && fs.existsSync(mdPath) ? [mdPath] : [];
+          },
+          getReadOnlyPaths: () => {
+            const doc = knowledgeBaseStore.getDocument(documentId);
+            const dir = doc?.document_dir ? fromRelative(baseDir, doc.document_dir) : '';
+            return dir && fs.existsSync(dir) ? [dir] : [];
+          },
+          notify: message => debugLog(documentId, `step:${stepKey}:diagnosis`, { message }),
+        })
+        : await worker();
       knowledgeBaseStore.saveDocumentStep(documentId, stepKey, { status: 'success', result });
       debugLog(documentId, `step:${stepKey}:success`);
       return result;
@@ -1245,10 +1265,17 @@ function createKnowledgeBaseService({ app, aiService, configStore, knowledgeBase
         supplementItems = null;
         candidateItems = [];
         const result = await runDocumentStep(documentId, 'build_blocks', async () => {
-          const rawBlocks = createRawBlocks(markdown);
+          // 每次执行（含诊断修复后的重试）均从磁盘重读最新 content.md。
+          const currentMarkdown = fs.existsSync(markdownPath) ? fs.readFileSync(markdownPath, 'utf-8').trim() : '';
+          if (!currentMarkdown) throw new Error('文档未解析出有效 Markdown 内容');
+          const rawBlocks = createRawBlocks(currentMarkdown);
           const semanticBlocks = mergeSemanticBlocks(rawBlocks);
           const filtered = filterBlocks(semanticBlocks);
           if (!filtered.blocks.length) throw new Error('筛选后没有可分析的正文内容');
+          if (currentMarkdown !== markdown) {
+            markdown = currentMarkdown;
+            knowledgeBaseStore.updateMarkdownMetadata(documentId, currentMarkdown);
+          }
           knowledgeBaseStore.saveBlocks(documentId, filtered.blocks, filtered.filtered_blocks);
           debugLog(documentId, 'prepare:blocks-ready', {
             raw_block_count: rawBlocks.length,
@@ -1262,7 +1289,7 @@ function createKnowledgeBaseService({ app, aiService, configStore, knowledgeBase
             }, {}),
           });
           return { block_count: filtered.blocks.length, filtered_block_count: filtered.filtered_blocks.length };
-        });
+        }, { editableMarkdown: true });
         blocks = knowledgeBaseStore.readBlocks(documentId);
         filteredBlocks = knowledgeBaseStore.readFilteredBlocks(documentId);
         updateDocument(documentId, { block_count: result.block_count, filtered_block_count: result.filtered_block_count }, webContents);

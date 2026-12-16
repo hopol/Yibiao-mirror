@@ -5,12 +5,12 @@ import type { ImageModelStatus, OutlineExpansionMode, OutlineMode, OutlineWordCo
 import type { ExportTemplateRecord, ExportTemplateScope } from '../../../shared/types/exportFormat';
 import type { KnowledgeBaseIndex, KnowledgeDocument } from '../../knowledge-base/types';
 import type { ContentGenerationOptions, ContentImageQuantity, ContentIllustrationKind, ContentTableRequirement, GlobalFactsMode, TechnicalPlanOriginalPlanFile, TechnicalPlanState } from '../types';
-import { DEFAULT_HTML_IMAGE_TYPES, normalizeContentGenerationOptions } from '../contentGenerationOptions';
+import { normalizeContentGenerationOptions } from '../contentGenerationOptions';
 import { generationSettingsTabs as tabs, type GenerationSettingsTab } from '../generationSettingsTabs';
 import { IMAGE_LAYOUTS, getDefaultImageLayoutShares, resolveImageLayoutShares, type ImageLayoutKey } from '../../../../electron/shared/imageLayout/index.mjs';
 import aiImageExampleUrl from '../../../../assets/generate_img_example/ai.png';
-import mermaidImageExampleUrl from '../../../../assets/generate_img_example/mermaid.png';
 import htmlImageExampleUrl from '../../../../assets/generate_img_example/html.png';
+import svgImageExampleUrl from '../../../../assets/generate_img_example/svg.png';
 import singleLayoutExampleUrl from '../../../../assets/generate_img_example/layout-single.webp';
 import imageTextLayoutExampleUrl from '../../../../assets/generate_img_example/layout-image-text.webp';
 import threeImagesLayoutExampleUrl from '../../../../assets/generate_img_example/layout-three-images.webp';
@@ -21,6 +21,7 @@ interface GenerationSettingsPageProps {
   onActiveTabChange: (tab: GenerationSettingsTab) => void;
   originalPlanFile: TechnicalPlanOriginalPlanFile | null;
   outlineMode: OutlineMode;
+  businessBlockedByPdf: boolean;
   outlineModeRequiresRegeneration: boolean;
   outlineExpansionMode: OutlineExpansionMode;
   outlineWordControlOptions: OutlineWordControlOptions;
@@ -29,6 +30,7 @@ interface GenerationSettingsPageProps {
   globalFactsMode: GlobalFactsMode;
   exportTemplateId: string;
   exportTemplateScope: ExportTemplateScope;
+  unifyHeadingNumbering: boolean;
   exportTemplates: ExportTemplateRecord[];
   exportTemplatesLoading: boolean;
   contentGenerationOptions?: ContentGenerationOptions;
@@ -45,6 +47,7 @@ interface GenerationSettingsPageProps {
   onGlobalFactsModeChange: (globalFactsMode: GlobalFactsMode) => Promise<void>;
   onExportTemplateIdChange: (templateId: string) => Promise<void>;
   onExportTemplateScopeChange: (scope: ExportTemplateScope) => Promise<void>;
+  onUnifyHeadingNumberingChange: (enabled: boolean) => Promise<void>;
   onCreateExportTemplate?: () => void;
   onContentGenerationOptionsChange: (options: ContentGenerationOptions) => Promise<void>;
 }
@@ -57,11 +60,12 @@ interface WordControlDraft {
 
 const emptyKnowledgeIndex: KnowledgeBaseIndex = { folders: [], documents: [] };
 
-const documentOptions: Array<{ value: OutlineMode; title: string; description: string }> = [
+const documentOptions: Array<{ value: OutlineMode; title: string; description: string; warning?: string }> = [
   {
     value: 'response-file',
     title: '完整投标文件',
     description: '按照招标文件响应要求完整生成',
+    warning: '商务部分不稳定，务必人工检查',
   },
   {
     value: 'standalone-technical',
@@ -72,6 +76,7 @@ const documentOptions: Array<{ value: OutlineMode; title: string; description: s
     value: 'standalone-business',
     title: '商务标独立成册',
     description: '按照招标文件响应要求仅生成商务部分',
+    warning: '商务部分不稳定，务必人工检查',
   },
 ];
 const outlineExpansionModeLabels: Record<OutlineExpansionMode, string> = {
@@ -137,8 +142,8 @@ const imageLayoutExamples: Record<ImageLayoutKey, { label: string; src: string }
 };
 const imageGenerationExamples: Record<ContentIllustrationKind, { src: string; alt: string }> = {
   ai: { src: aiImageExampleUrl, alt: 'AI 生图示例' },
-  mermaid: { src: mermaidImageExampleUrl, alt: 'Mermaid 生图示例' },
   html: { src: htmlImageExampleUrl, alt: 'HTML 生图示例' },
+  svg: { src: svgImageExampleUrl, alt: 'SVG 生图示例' },
 };
 const WORD_COUNT_INPUT_UNIT = 10000;
 // 渲染生图示例入口使用的帮助图标。
@@ -230,11 +235,13 @@ function normalizeGlobalFactsMode(value: GlobalFactsMode | undefined): GlobalFac
 }
 
 // 汇总生成前配置，并管理已有方案与参考知识库。
+/** 按招标原件可用性限制包含商务标的生成范围。 */
 function GenerationSettingsPage({
   activeTab,
   onActiveTabChange,
   originalPlanFile,
   outlineMode,
+  businessBlockedByPdf,
   outlineModeRequiresRegeneration,
   outlineExpansionMode,
   outlineWordControlOptions,
@@ -243,6 +250,7 @@ function GenerationSettingsPage({
   globalFactsMode,
   exportTemplateId,
   exportTemplateScope,
+  unifyHeadingNumbering,
   exportTemplates,
   exportTemplatesLoading,
   contentGenerationOptions,
@@ -259,6 +267,7 @@ function GenerationSettingsPage({
   onGlobalFactsModeChange,
   onExportTemplateIdChange,
   onExportTemplateScopeChange,
+  onUnifyHeadingNumberingChange,
   onCreateExportTemplate,
   onContentGenerationOptionsChange,
 }: GenerationSettingsPageProps) {
@@ -279,6 +288,7 @@ function GenerationSettingsPage({
   const [exportTemplateBusy, setExportTemplateBusy] = useState(false);
   const [defaultExportTemplateId, setDefaultExportTemplateId] = useState<string>();
   const [exportTemplateScopeBusy, setExportTemplateScopeBusy] = useState(false);
+  const [unifyHeadingNumberingBusy, setUnifyHeadingNumberingBusy] = useState(false);
   const [imageModelStatus, setImageModelStatus] = useState<ImageModelStatus>('untested');
   const [draftTableRequirement, setDraftTableRequirement] = useState<ContentTableRequirement>(() => (
     normalizeContentGenerationOptions(contentGenerationOptions, false).tableRequirement
@@ -287,8 +297,6 @@ function GenerationSettingsPage({
     normalizeContentGenerationOptions(contentGenerationOptions, false)
   ));
   const [contentOptionsBusy, setContentOptionsBusy] = useState(false);
-  const [htmlImageTypesDialogOpen, setHtmlImageTypesDialogOpen] = useState(false);
-  const [htmlImageTypesDraft, setHtmlImageTypesDraft] = useState(DEFAULT_HTML_IMAGE_TYPES);
   const [previewImage, setPreviewImage] = useState<{ src: string; alt: string } | null>(null);
   const [removeDialogOpen, setRemoveDialogOpen] = useState(false);
   const { showToast } = useToast();
@@ -604,6 +612,20 @@ function GenerationSettingsPage({
     }
   };
 
+  // 保存按模板统一标题序号开关，正文任务开始后仍可随时切换。
+  const saveUnifyHeadingNumbering = async (enabled: boolean) => {
+    if (enabled === unifyHeadingNumbering || unifyHeadingNumberingBusy) return;
+    try {
+      setUnifyHeadingNumberingBusy(true);
+      await onUnifyHeadingNumberingChange(enabled);
+      showToast('保存成功', 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '保存标题序号设置失败', 'error');
+    } finally {
+      setUnifyHeadingNumberingBusy(false);
+    }
+  };
+
   // 保存正文生成和可选修复设置，不改变已有正文和配图结果。
   const saveContentOptions = async (value: ContentGenerationOptions) => {
     if (generationConfigLocked || contentOptionsBusy) return false;
@@ -626,17 +648,15 @@ function GenerationSettingsPage({
     }
   };
 
-  // 改为 0 时关闭全部生图方式；从 0（或无任何生图方式）改为非 0 时恢复默认开启；非 0 档位之间切换保留用户已选的生图方式。
+  // 改为 0 时关闭全部生图方式；从 0 改为非 0 时恢复默认开启；非 0 档位之间切换保留用户已选的生图方式。
   const changeImageQuantity = (imageQuantity: ContentImageQuantity) => {
     const enabled = imageQuantity > 0;
-    const restoreDefaults = draftIllustrationOptions.imageQuantity <= 0 || !(draftIllustrationOptions.useAiImages
-      || draftIllustrationOptions.useMermaidImages || draftIllustrationOptions.useHtmlImages);
+    const restoreDefaults = draftIllustrationOptions.imageQuantity <= 0;
     void saveContentOptions({
       ...draftIllustrationOptions,
       tableRequirement: draftTableRequirement,
       imageQuantity,
       useAiImages: enabled && (restoreDefaults ? imageModelAvailable : draftIllustrationOptions.useAiImages),
-      useMermaidImages: enabled && (restoreDefaults || draftIllustrationOptions.useMermaidImages),
       useHtmlImages: enabled && (restoreDefaults || draftIllustrationOptions.useHtmlImages),
       useSingleImageLayout: true,
       useImageTextLayout: true,
@@ -645,15 +665,10 @@ function GenerationSettingsPage({
     });
   };
 
-  // 配图比例不为 0 时至少保留一种生图方式；AI 生图仅在模型可用时允许开启，均只在前端校验。
-  const toggleImageGenerationType = (key: 'useAiImages' | 'useMermaidImages' | 'useHtmlImages', checked: boolean) => {
+  // AI 生图仅在模型可用时允许开启；SVG 作为兜底不可关闭，因此允许同时关闭 AI 和 HTML。
+  const toggleImageGenerationType = (key: 'useAiImages' | 'useHtmlImages', checked: boolean) => {
     if (checked && key === 'useAiImages' && !imageModelAvailable) {
       showToast('AI生图不可用，请前往设置中配置生图模型', 'info');
-      return;
-    }
-    const enabledCount = [draftIllustrationOptions.useAiImages, draftIllustrationOptions.useMermaidImages, draftIllustrationOptions.useHtmlImages].filter(Boolean).length;
-    if (!checked && draftIllustrationOptions.imageQuantity > 0 && enabledCount <= 1) {
-      showToast('配图比例不为 0 时，至少保留一种生图方式', 'info');
       return;
     }
     void saveContentOptions({
@@ -661,20 +676,6 @@ function GenerationSettingsPage({
       tableRequirement: draftTableRequirement,
       [key]: checked,
     });
-  };
-
-  const openHtmlImageTypesDialog = () => {
-    setHtmlImageTypesDraft(draftIllustrationOptions.htmlImageTypes);
-    setHtmlImageTypesDialogOpen(true);
-  };
-
-  const confirmHtmlImageTypes = async () => {
-    const saved = await saveContentOptions({
-      ...draftIllustrationOptions,
-      tableRequirement: draftTableRequirement,
-      htmlImageTypes: htmlImageTypesDraft,
-    });
-    if (saved) setHtmlImageTypesDialogOpen(false);
   };
 
   const toggleKnowledgeDocument = (document: KnowledgeDocument) => {
@@ -873,19 +874,23 @@ function GenerationSettingsPage({
                     type="radio"
                     name="technical-plan-outline-mode"
                     value={option.value}
+                    disabled={businessBlockedByPdf && option.value !== 'standalone-technical'}
                     checked={outlineMode === option.value}
                     onChange={() => void saveOutlineMode(option.value)}
                   />
                   <strong>{option.title}</strong>
                   <small>{option.description}</small>
+                  {option.warning && <small className="generation-settings-warning-note">{option.warning}</small>}
                 </label>
               ))}
               <div className="generation-settings-option-status" role="status" aria-live="polite">
-                {outlineModeBusy
-                  ? '正在保存生成范围...'
-                  : outlineModeRequiresRegeneration
-                    ? '生成范围已改变，当前目录和正文仍保留原结果，重新生成目录后生效。'
-                    : ''}
+                {businessBlockedByPdf
+                  ? 'PDF 未检测到有效文字层，且没有可用的 Word 原件。请上传 Word 原件或文字版 PDF。'
+                  : outlineModeBusy
+                    ? '正在保存生成范围...'
+                    : outlineModeRequiresRegeneration
+                      ? '生成范围已改变，当前目录和正文仍保留原结果，重新生成目录后生效。'
+                      : ''}
               </div>
             </fieldset>
           ) : activeTab === 'existing-plan' ? (
@@ -914,7 +919,7 @@ function GenerationSettingsPage({
                     removeDisabled={originalPlanBusy}
                   />
                 ) : (
-                  <UploadEmpty title="等待已有技术方案" hint="上传后将在目录和正文阶段保留、优化并扩充原方案内容。">
+                  <UploadEmpty>
                     <button type="button" className="text-button" onClick={() => void importOriginalPlan()} disabled={generationConfigLocked || originalPlanBusy}>选择已有方案</button>
                   </UploadEmpty>
                 )}
@@ -953,7 +958,6 @@ function GenerationSettingsPage({
               <div className="content-generation-config-row">
                 <span>
                   <strong>全文字数/页数预设</strong>
-                  <small>在目录生成阶段，就要预设好全文生成的字数，默认0表示不控制</small>
                 </span>
               </div>
               <div className="outline-word-control-options">
@@ -988,8 +992,7 @@ function GenerationSettingsPage({
                   </label>
                 </div>
                 <small className="outline-word-control-help">
-                  <span>填2代表20000字，0.15代表1500字，默认0表示不限制；每小节建议字数用于目录规模估算；设置全文字数时，正文按编排分配的小节目标生成，未设置全文字数时沿用本节建议。</span>
-
+                  <span>注意单位是万，填0表示不限制</span>
                 </small>
                 <div className="outline-word-control-estimate">
                   <div className="outline-word-control-estimate-label">预估页数</div>
@@ -1012,7 +1015,6 @@ function GenerationSettingsPage({
                 <label className="content-generation-config-row">
                   <span>
                     <strong>表格需求</strong>
-                    <small>设置正文编排时需要安排的表格数量倾向。</small>
                   </span>
                   <select
                     value={draftTableRequirement}
@@ -1028,7 +1030,7 @@ function GenerationSettingsPage({
               </div>
               <div className="content-generation-config-group">
                 <div className="content-generation-config-row">
-                  <span><strong>字数不达标修复</strong><small>开启后，正文生成完成时按全文字数范围进行扩缩写；关闭时只统计字数。</small></span>
+                  <span><strong>字数不达标修复</strong><small className="generation-settings-warning-note">开启后保障字数在预设范围内，但速度会变慢</small></span>
                   <AppSwitch
                     checked={draftIllustrationOptions.wordCountRepair}
                     disabled={contentConfigLocked || contentOptionsBusy}
@@ -1052,7 +1054,7 @@ function GenerationSettingsPage({
               <div className="content-generation-config-list">
                 <div className="content-generation-config-group">
                   <label className="content-generation-config-row">
-                    <span><strong>配图比例</strong><small>参与配图的小节数占 AI 生成小节总数的目标百分比</small></span>
+                    <span><strong>配图比例</strong></span>
                     <select
                       value={draftIllustrationOptions.imageQuantity}
                       disabled={contentConfigLocked || contentOptionsBusy}
@@ -1067,7 +1069,6 @@ function GenerationSettingsPage({
                 <div className="content-generation-config-group generation-settings-image-layout-group">
                   <div className="generation-settings-image-layout-head">
                     <strong>配图布局</strong>
-                    <small>参与配图的小节按以下占比分配布局；关闭某类布局后，其占比均分给其他开启的布局。</small>
                   </div>
                   {IMAGE_LAYOUTS.map(({ key, optionKey }) => {
                     const { label, src } = imageLayoutExamples[key];
@@ -1076,7 +1077,7 @@ function GenerationSettingsPage({
                     const checked = imageLayoutShares[key] > 0;
                     const available = defaultImageLayoutShares[key] > 0;
                     const isLastEnabled = checked && enabledImageLayoutCount === 1;
-                    const hint = !available ? '当前配图比例下不使用' : isLastEnabled ? '至少保留一种布局' : '';
+                    const hint = isLastEnabled ? '至少保留一种布局' : '';
                     return (
                       <div className="content-generation-config-row" key={key}>
                         <div>
@@ -1133,22 +1134,6 @@ function GenerationSettingsPage({
                 <div className="content-generation-config-group">
                   <div className="content-generation-config-row">
                     <div className="content-generation-image-option-title">
-                      <strong>使用 Mermaid 生图</strong>
-                      <button type="button" className="content-generation-example-button" onClick={() => setPreviewImage(imageGenerationExamples.mermaid)} aria-label="查看 Mermaid 生图示例" title="查看 Mermaid 生图示例">
-                        <ImageExampleIcon />
-                      </button>
-                    </div>
-                    <AppSwitch
-                      checked={draftIllustrationOptions.useMermaidImages}
-                      disabled={contentConfigLocked || contentOptionsBusy}
-                      onCheckedChange={(checked) => toggleImageGenerationType('useMermaidImages', checked)}
-                      aria-label="是否使用 Mermaid 生图"
-                    />
-                  </div>
-                </div>
-                <div className="content-generation-config-group">
-                  <div className="content-generation-config-row">
-                    <div className="content-generation-image-option-title">
                       <strong>生成 HTML 图片</strong>
                       <button type="button" className="content-generation-example-button" onClick={() => setPreviewImage(imageGenerationExamples.html)} aria-label="查看 HTML 生图示例" title="查看 HTML 生图示例">
                         <ImageExampleIcon />
@@ -1164,30 +1149,35 @@ function GenerationSettingsPage({
                 </div>
                 <div className="content-generation-config-group">
                   <div className="content-generation-config-row">
-                    <span><strong>HTML图片二次优化</strong><small>开启后检查 HTML 图片的字号、越界、重叠等排版问题，并由 Agent 修复。</small></span>
+                    <div className="content-generation-image-option-title">
+                      <strong>生成 SVG 图片</strong>
+                      <button type="button" className="content-generation-example-button" onClick={() => setPreviewImage(imageGenerationExamples.svg)} aria-label="查看 SVG 生图示例" title="查看 SVG 生图示例">
+                        <ImageExampleIcon />
+                      </button>
+                    </div>
                     <AppSwitch
-                      checked={draftIllustrationOptions.htmlImageOptimization}
+                      checked={draftIllustrationOptions.imageQuantity > 0}
+                      disabled
+                      onCheckedChange={() => {}}
+                      aria-label="是否生成 SVG 图片"
+                    />
+                  </div>
+                </div>
+                <div className="content-generation-config-group">
+                  <div className="content-generation-config-row">
+                    <span><strong>Coding 绘图优化</strong><small className="generation-settings-warning-note">开启后HTML与SVG图片质量会更高，生成速度变慢</small></span>
+                    <AppSwitch
+                      checked={draftIllustrationOptions.codingImageOptimization}
                       disabled={contentConfigLocked || contentOptionsBusy}
                       onCheckedChange={(checked) => void saveContentOptions({
                         ...draftIllustrationOptions,
                         tableRequirement: draftTableRequirement,
-                        htmlImageOptimization: checked,
+                        codingImageOptimization: checked,
                       })}
-                      aria-label="HTML图片二次优化"
+                      aria-label="Coding 绘图优化"
                     />
                   </div>
                 </div>
-                {draftIllustrationOptions.useHtmlImages && (
-                  <div className="content-generation-config-group">
-                    <div className="content-generation-config-row">
-                      <span>
-                        <strong>高级设置</strong>
-                        <small>设置允许生成的 HTML 图片类型。</small>
-                      </span>
-                      <button type="button" className="secondary-action" onClick={openHtmlImageTypesDialog} disabled={contentConfigLocked || contentOptionsBusy}>打开</button>
-                    </div>
-                  </div>
-                )}
               </div>
             </section>
           ) : activeTab === 'writing' ? (
@@ -1217,7 +1207,6 @@ function GenerationSettingsPage({
               <section className="generation-settings-export-template-section">
                 <div className="generation-settings-appearance-head">
                   <strong>导出模板选择</strong>
-                  <span>决定预览和最终 Word 的纸张、页眉页脚、字体、标题、表格及图片样式。</span>
                 </div>
                 <div className="generation-settings-export-template-control">
                   <select
@@ -1263,7 +1252,6 @@ function GenerationSettingsPage({
               <section className="generation-settings-export-template-section">
                 <div className="generation-settings-appearance-head">
                   <strong id="generation-settings-export-template-scope-label">模板样式范围</strong>
-                  <span id="generation-settings-export-template-scope-description">纸张、方向、双栏、页边距、一级标题另起页和各级标题样式（首行缩进除外）始终应用于整个文件；其余样式（包括页眉页脚、页码和首页不同）遵循所选范围。选择仅技术方案时，AI 与非 AI 范围交界处另起页。</span>
                 </div>
                 <div className="generation-settings-export-template-control">
                   <select
@@ -1271,31 +1259,40 @@ function GenerationSettingsPage({
                     disabled={exportTemplateScopeBusy}
                     onChange={(event) => void saveExportTemplateScope(event.target.value as ExportTemplateScope)}
                     aria-labelledby="generation-settings-export-template-scope-label"
-                    aria-describedby="generation-settings-export-template-scope-description"
                   >
                     <option value="ai-only">仅技术方案（AI 生成目录）</option>
                     <option value="document">整个文件</option>
                   </select>
                 </div>
               </section>
-              <section className="generation-settings-export-template-section">
-                <div className="generation-settings-appearance-head">
+              <div className="content-generation-config-row">
+                <span>
+                  <strong>按模板统一标题序号</strong>
+                  <small className="generation-settings-warning-note">开启后按所选模板，统一标题风格；关闭则直接使用招标文件中的标题</small>
+                </span>
+                <AppSwitch
+                  checked={unifyHeadingNumbering}
+                  disabled={unifyHeadingNumberingBusy}
+                  onCheckedChange={(checked) => void saveUnifyHeadingNumbering(checked)}
+                  aria-label="按模板统一标题序号"
+                />
+              </div>
+              <div className="content-generation-config-row">
+                <span>
                   <strong>格式自检及修复</strong>
-                  <span>开启后，正文完成时按所选模板导出并检测页栏留白，对留白过多的小节补写；关闭则跳过，直接转换 Word。正文任务开始后锁定。</span>
-                </div>
-                <div className="generation-settings-export-template-control">
-                  <AppSwitch
-                    checked={draftIllustrationOptions.layoutCheck}
-                    disabled={contentConfigLocked || contentOptionsBusy}
-                    onCheckedChange={(checked) => void saveContentOptions({
-                      ...draftIllustrationOptions,
-                      tableRequirement: draftTableRequirement,
-                      layoutCheck: checked,
-                    })}
-                    aria-label="格式自检及修复"
-                  />
-                </div>
-              </section>
+                  <small className="generation-settings-warning-note">有效修复格式错误、遮挡、白页，但速度变很慢</small>
+                </span>
+                <AppSwitch
+                  checked={draftIllustrationOptions.layoutCheck}
+                  disabled={contentConfigLocked || contentOptionsBusy}
+                  onCheckedChange={(checked) => void saveContentOptions({
+                    ...draftIllustrationOptions,
+                    tableRequirement: draftTableRequirement,
+                    layoutCheck: checked,
+                  })}
+                  aria-label="格式自检及修复"
+                />
+              </div>
             </section>
           ) : (
             <div className="generation-settings-placeholder" role="status">
@@ -1305,27 +1302,6 @@ function GenerationSettingsPage({
           )}
         </fieldset>
       </section>
-
-      <Dialog.Root open={htmlImageTypesDialogOpen} onOpenChange={(open) => !contentOptionsBusy && setHtmlImageTypesDialogOpen(open)}>
-        <Dialog.Portal>
-          <Dialog.Overlay className="content-regenerate-modal html-image-types-modal" />
-          <Dialog.Content className="content-regenerate-card html-image-types-card" aria-describedby={undefined}>
-            <div className="content-regenerate-card-head">
-              <Dialog.Title>HTML 可生成的图片类型</Dialog.Title>
-            </div>
-            <textarea
-              value={htmlImageTypesDraft}
-              onChange={(event) => setHtmlImageTypesDraft(event.target.value)}
-              disabled={generationConfigLocked || contentOptionsBusy}
-              aria-label="HTML 可生成的图片类型"
-            />
-            <div className="content-regenerate-actions">
-              <Dialog.Close className="secondary-action" type="button" disabled={generationConfigLocked || contentOptionsBusy}>取消</Dialog.Close>
-              <button type="button" className="primary-action" onClick={() => void confirmHtmlImageTypes()} disabled={generationConfigLocked || contentOptionsBusy}>{contentOptionsBusy ? '正在保存...' : '确认'}</button>
-            </div>
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
 
       <Dialog.Root open={Boolean(previewImage)} onOpenChange={(open) => !open && setPreviewImage(null)}>
         <Dialog.Portal>
