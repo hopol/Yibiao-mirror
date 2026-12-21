@@ -165,7 +165,6 @@ const workspaceDatabaseChannels = [
   'technical-plan:read-tender-source-markdown',
   'technical-plan:update-step',
   'technical-plan:save-bid-analysis-config',
-  'technical-plan:save-outline-selection',
   'technical-plan:save-outline',
   'technical-plan:save-global-facts',
   'technical-plan:save-content-generation-options',
@@ -233,8 +232,6 @@ const workspaceDatabaseChannels = [
   'tasks:start-bid-analysis',
   'tasks:cancel-pending-bid-analysis',
   'tasks:start-outline-generation',
-  'tasks:confirm-outline-selection',
-  'tasks:suppress-outline-selection-auto-confirmation',
   'tasks:confirm-business-fill-review',
   'tasks:suppress-business-fill-review-auto-confirmation',
   'tasks:start-bid-template-extraction',
@@ -401,7 +398,7 @@ function registerWorkspaceDatabaseServices({ app, configStore, aiService, agentS
 function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerUpdateDownload, isUpdateCacheInUse, quitAndInstall, getLatestVersion, getUpdateDownloadUrl, gpuStartupState = {}, gpuTrialArg = '--yibiao-trial-hardware-acceleration', forceDisableGpuArgs = [], openDeveloperTokenStatsWindow, closeDeveloperTokenStatsWindow, openDeveloperAgentMonitorWindow, closeDeveloperAgentMonitorWindow, getRendererWindowUrl }) {
   void checkRequiredOnlineServices();
   const configStore = createConfigStore(app);
-  initLocalImageRenderService({ configStore });
+  const localImageRenderService = initLocalImageRenderService({ configStore });
   const licenseService = createLicenseService({ app, configStore });
   const noticeMediaCacheService = createNoticeMediaCacheService({ app });
   const officialAccountService = createOfficialAccountService({ app, configStore, powerMonitor });
@@ -446,6 +443,7 @@ function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerU
     await openXmlHelperService.closeBlindCheck?.();
     duplicateCheckService?.close?.();
     dualLayerPdfService.close();
+    localImageRenderService.close();
   };
 
   const closeServicesBeforeExit = async () => {
@@ -711,7 +709,10 @@ function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerU
 
   return {
     closeServices,
-    closeHiddenWindows: () => dualLayerPdfService.close(),
+    closeHiddenWindows: () => {
+      dualLayerPdfService.close();
+      localImageRenderService.close();
+    },
   };
 }
 

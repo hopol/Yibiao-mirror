@@ -5,11 +5,14 @@ const { captureExportFailure, readExportFailure, buildExportRepairRequirement } 
 const { createContentGenerationImageTools, imageToolNames } = require('./contentGenerationImageTools.cjs');
 const { resolveImageKinds } = require('./contentImageKinds.cjs');
 const { NATIVE_AGENT_TOOLS } = require('./agent/agentToolEnvironment.cjs');
+const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 
 // 正文首次生成后的人工要求、小节修改补写和导出修复共用独立持久会话；收尾只刷新实际改动。
 async function runBidDocumentAdjustmentTask({ app, agentService, aiService, workspaceStore, openXmlHelperService,
   credentialLibraryService, technicalPlanExport, payload, taskControl, updateTask, checkpointTask }) {
   const signal = taskControl.signal;
+  const controller = new AbortController();
+  const runSignal = AbortSignal.any([signal, controller.signal]);
   let task = checkpointTask({ stats: { adjustment: { origin: payload.origin, requirement: payload.requirement, section_ids: payload.sectionIds,
     failure_id: payload.failureId, export_options: payload.exportOptions, phase: 'preparing' } }, logs: ['正在准备投标文件 AI 调整'] }).task;
   if (workspaceStore.hasBidTemplate()) workspaceStore.ensureBidTemplateBlank();
@@ -47,8 +50,11 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
     before = result.snapshot;
     markPending();
   }
-  // 配图方式沿用用户的正文配图设置。
-  const imageKinds = resolveImageKinds(context.plan.contentGenerationOptions);
+  // 配图方式沿用用户的正文配图设置；若目录含工程附表则确保开放 HTML/SVG 本地转图。
+  const baseImageKinds = resolveImageKinds(context.plan.contentGenerationOptions);
+  const imageKinds = context.sections.some(item => item.content_mode === 'engineering-appendix')
+    ? [...new Set([...baseImageKinds, 'html', 'svg'])]
+    : baseImageKinds;
   try {
     // 导出修复不另设诊断：调整会话按失败现场自行定位和修改，结束本轮后由验收实际整本导出。
     // 人工修改与导出修复共用会话，任务类型决定提示中的完成方式和验收目标。
@@ -69,13 +75,14 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
       workspace_instructions: `${adjustmentWorkspaceInstructions(context)}${failureId ? `\n可只读查阅导出失败现场：${readExportFailure(app, failureId).dir}` : ''}`,
       // 目录与材料说明按最新数据写入工作区，提示词只保留本次要求和结束方式；结果说明取结束总结。
       files: buildAdjustmentFiles(context),
-      signal, max_retries: 0, timeout_ms: 60 * 60 * 1000,
+      signal: runSignal, max_retries: 0, timeout_ms: 60 * 60 * 1000,
       active_tools: [...NATIVE_AGENT_TOOLS, 'ask-user', 'report-failure', 'json-validation',
         ...(context.bodyDir ? imageToolNames(imageKinds) : [])],
       create_tools: toolContext => context.bodyDir ? createContentGenerationImageTools({
-        aiService, signal, imageKinds, onActivity: activity, resourceWorkspaceDir: context.bodyDir,
+        aiService, signal: runSignal, imageKinds, onActivity: activity, resourceWorkspaceDir: context.bodyDir,
         codingImageOptimization: context.plan.contentGenerationOptions?.codingImageOptimization === true,
-        getSections: () => adjustmentSections(workspaceStore.loadTechnicalPlan().outlineData?.outline).filter(item => item.content_mode === 'ai-generate'),
+        getSections: () => adjustmentSections(workspaceStore.loadTechnicalPlan().outlineData?.outline).filter(item => isHtmlBodyMode(item.content_mode)),
+        failTask: error => { if (!controller.signal.aborted) controller.abort(error); },
       }, toolContext) : [],
       onSessionStarted() { markPending(); },
       onActivity: activity,
