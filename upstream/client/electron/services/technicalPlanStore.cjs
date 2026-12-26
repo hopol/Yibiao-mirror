@@ -1,10 +1,19 @@
-const { isHtmlBodyMode, numberOutline, ruleBasisFields } = require('./technicalPlanOutline.cjs');
+const {
+  ADAPTIVE_BUSINESS_CONTENT_MODES,
+  collectActiveBidTemplateChapterIds,
+  isEffectiveHtmlBodyLeaf,
+  isHtmlBodyMode,
+  numberOutline,
+  ruleBasisFields,
+} = require('./technicalPlanOutline.cjs');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { getBidAnalysisTasks } = require('./bidAnalysisTask.cjs');
 const {
+  getAgentRuntimeDir,
   getTechnicalPlanDir,
+  getTechnicalPlanContentBodyDir,
   getTechnicalPlanBidTemplatePath,
   getTechnicalPlanBidTemplateSourcePath,
   getTechnicalPlanBidTemplateFieldsPath,
@@ -25,13 +34,11 @@ const {
   TEMPLATE_EXTRACTION_AGENT_TASK_KEY,
 } = require('./outlineGenerationAgentV2Config.cjs');
 const { GLOBAL_FACTS_AGENT_TASK_KEY } = require('./globalFactsAgentV2Config.cjs');
-const { ORIGINAL_RESTORATION_AGENT_TASK_KEY } = require('./originalPlanRestorationAgentConfig.cjs');
-const { BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY, RULE_PAGE_AGENT_TASK_KEY } = require('./businessTemplateFillAgentConfig.cjs');
-// 与 rulePageCompileTask.cjs 的 RULE_PAGE_TABLES_VERSION 一致；此处不引用任务模块，避免 Store 加载 Agent 依赖。
+const { CONTENT_TASK_KEY_PREFIX, isContentTaskKey } = require('./contentTools/agentSessionRuntimeTool.cjs');
+// 与 openxmlBusinessTemplateTool.cjs 的 RULE_PAGE_TABLES_VERSION 一致；此处不引用任务模块，避免 Store 加载 Agent 依赖。
 const RULE_PAGE_TABLES_VERSION = 3;
-const { CONTENT_GENERATION_AGENT_TASK_KEY } = require('./contentGenerationAgent.cjs');
 const { BID_DOCUMENT_ADJUSTMENT_KEY } = require('./bidDocumentAdjustmentContext.cjs');
-const { originalImageReferences } = require('./originalPlanRestoration.cjs');
+const { originalImageReferences } = require('./contentTools/originalRangeRestorerTool.cjs');
 const { DEFAULT_EXPORT_TEMPLATE_ID: defaultExportTemplateId } = require('./systemExportTemplates.cjs');
 
 const tenderMarkdownRelativePath = path.join('technical-plan', 'tender.md').replace(/\\/g, '/');
@@ -44,9 +51,12 @@ const bidTemplateFieldsRelativePath = path.join('technical-plan', 'bid-template-
 const bidTemplateBlankRelativePath = path.join('technical-plan', 'bid-template-blank.docx').replace(/\\/g, '/');
 // 提取底稿末尾追加商务生成模板后的底稿，只在商务填写生成了模板时存在。
 const bidTemplateBaseRelativePath = path.join('technical-plan', 'bid-template-base.docx').replace(/\\/g, '/');
-// 字段清单中由商务模版填写写入的键，前五者互斥（blank 表示逐行清单表未使用的单元格留空），link 为填写 Agent 声明的联动；失效时一并清除。
-const BID_TEMPLATE_FILL_KEYS = ['value', 'selected', 'image_id', 'unresolved_reason', 'blank', 'link'];
+// 字段清单中由商务模版填写写入的键，前五者互斥（blank 表示逐行清单表未使用的单元格留空），link 为填写 Agent 声明的联动，fact_ref 为动态事实变量绑定；失效时一并清除。
+const BID_TEMPLATE_FILL_KEYS = ['value', 'selected', 'image_id', 'unresolved_reason', 'blank', 'link', 'fact_ref'];
 const originalPlanMarkdownRelativePath = path.join('technical-plan', 'original-plan.md').replace(/\\/g, '/');
+const pricedBoqMarkdownRelativePath = path.join('technical-plan', 'priced-boq.md').replace(/\\/g, '/');
+const pricedBoqPdfRelativePath = path.join('technical-plan', 'priced-boq-source.pdf').replace(/\\/g, '/');
+const pricedBoqDocxRelativePath = path.join('technical-plan', 'priced-boq-source.docx').replace(/\\/g, '/');
 const originalOutlineRuntimeFileName = 'original-outline-runtime.json';
 const appendixSpecsFileName = 'appendix-specs.json';
 const defaultOutlineWordControlOptions = Object.freeze({
@@ -74,6 +84,9 @@ const initialState = {
   tenderFile: null,
   tenderFiles: [],
   originalPlanFile: null,
+  pricedBoqFile: null,
+  darkBidMode: null,
+  darkBidSourceHash: null,
   projectOverview: '',
   techRequirements: '',
   bidAnalysisMode: 'key',
@@ -117,6 +130,7 @@ const taskFieldTypes = {
   bidAnalysisTask: 'bid-analysis',
   outlineGenerationTask: 'outline-generation',
   outlineAdjustmentTask: 'outline-adjustment',
+  outlineNodeClassificationTask: 'outline-node-classification',
   bidTemplateExtractionTask: 'bid-template-extraction',
   rulePageCompileTask: 'rule-page-compile',
   globalFactsTask: 'global-facts-generation',
@@ -231,6 +245,11 @@ function normalizeBidSectionMode(value) {
 
 function normalizeBidSectionExtractionStatus(value) {
   return normalizeStatus(value, ['idle', 'running', 'success', 'error'], 'idle');
+}
+
+// 规范化暗标识别结论枚举值。
+function normalizeDarkBidMode(value) {
+  return value === 'dark' || value === 'bright' ? value : null;
 }
 
 function normalizeBidSectionRanges(value) {
@@ -506,14 +525,88 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
   function isDocumentAdjustmentEnabled() {
     return Boolean(ensureMetaRow().document_adjustment_enabled_at);
   }
+  // 批量清理按 technical-plan-content:* 命名的全部正文期持久 Agent 会话。
+  function clearContentPersistentTasks(filter) {
+    const tasksDir = path.join(getAgentRuntimeDir(app), 'pi', 'tasks');
+    if (!fs.existsSync(tasksDir)) return;
+    for (const entry of fs.readdirSync(tasksDir, { withFileTypes: true })) {
+      if (!isContentTaskKey(entry.name)) continue;
+      if (typeof filter === 'function' && !filter(entry.name)) continue;
+      fs.rmSync(path.join(tasksDir, entry.name), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+  // 清空正文共享正式产物目录 workspace/technical-plan/content-body/。
+  function clearContentBodyDir() {
+    const bodyDir = getTechnicalPlanContentBodyDir(app);
+    if (fs.existsSync(bodyDir)) {
+      removeWorkspacePathSync(bodyDir);
+    }
+  }
+  // 扫描当前目录仍保留的小节 HTML 引用，回收 content-body/图片/ 下未被引用的孤儿生成图及孤儿绘图源码（保留活跃图片关联的源码与源码映射表）。
+  function cleanupOrphanContentBodyImages() {
+    const bodyDir = getTechnicalPlanContentBodyDir(app);
+    const htmlDir = path.join(bodyDir, '正文');
+    const imagesDir = path.join(bodyDir, '图片');
+    if (!fs.existsSync(imagesDir)) return;
+    const activeNodeIds = new Set(
+      db.prepare('SELECT node_id FROM technical_plan_outline_nodes').all().map(row => row.node_id),
+    );
+    const referencedRefs = new Set();
+    const referencedFiles = new Set();
+    const referencedStems = new Set();
+    if (fs.existsSync(htmlDir)) {
+      for (const entry of fs.readdirSync(htmlDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.html')) continue;
+        const decodedId = decodeURIComponent(entry.name.slice(0, -5));
+        if (!activeNodeIds.has(decodedId)) continue;
+        const html = fs.readFileSync(path.join(htmlDir, entry.name), 'utf8');
+        for (const match of html.matchAll(/data-yb-asset-ref=["']([^"']+)["']/g)) {
+          const ref = String(match[1] || '').replace(/\\/g, '/').trim();
+          if (!ref.startsWith('图片/')) continue;
+          const baseName = path.posix.basename(ref);
+          referencedRefs.add(ref);
+          referencedFiles.add(baseName);
+          referencedStems.add(baseName.replace(/\.[^.]+$/, ''));
+        }
+      }
+    }
+    const sourceMapPath = path.join(imagesDir, '源码映射.json');
+    const referencedSourceFiles = new Set();
+    if (fs.existsSync(sourceMapPath)) {
+      const rawMap = safeJsonParse(fs.readFileSync(sourceMapPath, 'utf8'), {});
+      const retainedMap = {};
+      let mapChanged = false;
+      for (const [assetRef, sourceRel] of Object.entries(rawMap || {})) {
+        const normAsset = String(assetRef || '').replace(/\\/g, '/').trim();
+        const normSource = String(sourceRel || '').replace(/\\/g, '/').trim();
+        if (referencedRefs.has(normAsset) && normSource) {
+          retainedMap[normAsset] = normSource;
+          referencedSourceFiles.add(path.posix.basename(normSource));
+        } else {
+          mapChanged = true;
+        }
+      }
+      if (Object.keys(retainedMap).length === 0) {
+        fs.rmSync(sourceMapPath, { force: true });
+      } else if (mapChanged) {
+        const tmpPath = `${sourceMapPath}.tmp`;
+        fs.writeFileSync(tmpPath, `${JSON.stringify(retainedMap, null, 2)}\n`, 'utf8');
+        fs.renameSync(tmpPath, sourceMapPath);
+      }
+    }
+    for (const entry of fs.readdirSync(imagesDir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.name === '源码映射.json') continue;
+      const stem = entry.name.replace(/\.(?:iso\.js|infographic|html|svg|png|jpe?g|webp)$/i, '');
+      if (referencedFiles.has(entry.name) || referencedStems.has(stem) || referencedSourceFiles.has(entry.name)) continue;
+      fs.rmSync(path.join(imagesDir, entry.name), { force: true });
+    }
+  }
   function deleteOutlineAgentTask() {
     clearDocumentAdjustment();
     agentService.deletePersistentTask(OUTLINE_AGENT_TASK_KEY);
     agentService.deletePersistentTask(TEMPLATE_EXTRACTION_AGENT_TASK_KEY);
-    agentService.deletePersistentTask(ORIGINAL_RESTORATION_AGENT_TASK_KEY);
-    agentService.deletePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
-    agentService.deletePersistentTask(BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY);
-    agentService.deletePersistentTask(RULE_PAGE_AGENT_TASK_KEY);
+    clearContentPersistentTasks();
+    clearContentBodyDir();
   }
   function deleteGlobalFactsAgentTask() {
     agentService.deletePersistentTask(GLOBAL_FACTS_AGENT_TASK_KEY);
@@ -554,6 +647,9 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
   const rulePageTablesPath = path.join(path.dirname(bidTemplatePath), 'rule-page-tables.json');
   const bidTemplateBasePath = path.join(path.dirname(bidTemplatePath), 'bid-template-base.docx');
   const originalPlanMarkdownPath = getTechnicalPlanOriginalPlanMarkdownPath(app);
+  const pricedBoqMarkdownPath = path.join(path.dirname(originalPlanMarkdownPath), 'priced-boq.md');
+  const pricedBoqPdfPath = path.join(path.dirname(originalPlanMarkdownPath), 'priced-boq-source.pdf');
+  const pricedBoqDocxPath = path.join(path.dirname(originalPlanMarkdownPath), 'priced-boq-source.docx');
   const originalOutlineRuntimePath = path.join(path.dirname(originalPlanMarkdownPath), originalOutlineRuntimeFileName);
   const appendixSpecsPath = path.join(path.dirname(tenderMarkdownPath), appendixSpecsFileName);
   const workspaceDir = path.dirname(path.dirname(tenderMarkdownPath));
@@ -1104,6 +1200,32 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     return lockError;
   }
 
+  // 重新提取投标模版前清理旧模版及正文运行时中的商务填写与规则页码状态（保留已有技术正文）。
+  function resetBidTemplateAndBusinessState() {
+    clearBidTemplate();
+    const runtime = safeJsonParse(readMetaRow().content_generation_runtime_json, null);
+    if (runtime && typeof runtime === 'object') {
+      const { business_fill: _bf, rule_page: _rp, locked_bid_total: _locked, ...rest } = runtime;
+      if (Array.isArray(rest.tasks)) {
+        rest.tasks = rest.tasks.filter((item) => (
+          item?.outputKind !== 'business-template'
+          && item?.outputKind !== 'rule-table'
+          && item?.taskId !== 'cat:template-fill'
+          && item?.taskId !== 'cat:rule-page'
+          && item?.taskId !== 'flow:business-render'
+        ));
+      }
+      updateMeta({ content_generation_runtime_json: Object.keys(rest).length ? JSON.stringify(rest) : null });
+    }
+    const contentTaskRow = db.prepare("SELECT stats_json FROM technical_plan_tasks WHERE type = 'content-generation'").get();
+    const taskStats = safeJsonParse(contentTaskRow?.stats_json, null);
+    if (taskStats?.content && (taskStats.content.business_fill || taskStats.content.rule_page)) {
+      const { business_fill: _tbf, rule_page: _trp, ...content } = taskStats.content;
+      db.prepare("UPDATE technical_plan_tasks SET stats_json = ? WHERE type = 'content-generation'")
+        .run(JSON.stringify({ ...taskStats, content }));
+    }
+  }
+
   function readBidTemplateFields() {
     return JSON.parse(fs.readFileSync(bidTemplateFieldsPath, 'utf-8'));
   }
@@ -1137,12 +1259,28 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     writeBidTemplateFile(bidTemplateBlankPath, tempPath => fs.copyFileSync(bidTemplatePath, tempPath));
   }
 
-  // entries 按字段 id 给出 value / selected / image_id / unresolved_reason / blank 之一，未列出的字段清除旧值。
-  function saveBidTemplateFieldValues(entries) {
-    const payload = readBidTemplateFields();
-    payload.fields = payload.fields.map(field => ({ ...withoutBidTemplateFillValues(field), ...(entries[field.id] || {}) }));
+  // 原子写回完整商务模版字段清单 JSON。
+  function writeBidTemplateFieldsPayload(payload) {
     writeBidTemplateFile(bidTemplateFieldsPath, tempPath => fs.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf-8'));
     return payload;
+  }
+
+  // 读取当前有效商务模版章节 ID 列表（双模态商务专项无实际表单字段时不计入）。
+  function getActiveBidTemplateChapterIds(outline = null) {
+    if (!fs.existsSync(bidTemplatePath) || !fs.existsSync(bidTemplateFieldsPath)) return [];
+    const resolvedOutline = outline ?? (loadOutlineData(readMetaRow())?.outline || []);
+    return collectActiveBidTemplateChapterIds(readBidTemplateFields(), resolvedOutline);
+  }
+
+  // entries 按字段 id 给出 value / selected / image_id / unresolved_reason / blank 之一；传 scopedFieldIds 时仅更新指定切片内字段，保留他章已填值。
+  function saveBidTemplateFieldValues(entries, { scopedFieldIds = null } = {}) {
+    const payload = readBidTemplateFields();
+    const scopedSet = scopedFieldIds ? new Set(scopedFieldIds) : null;
+    payload.fields = payload.fields.map((field) => {
+      if (scopedSet && !scopedSet.has(field.id) && !Object.hasOwn(entries, field.id)) return field;
+      return { ...withoutBidTemplateFillValues(field), ...(entries[field.id] || {}) };
+    });
+    return writeBidTemplateFieldsPayload(payload);
   }
 
   // 规则和页码编制结果：没有时为 null。
@@ -1184,17 +1322,18 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     if (fs.existsSync(rulePageTablesPath)) stageContentFileRemoval(changes, rulePageTablesPath);
   }
 
-  // 已填值和规则和页码编制结果随正文一起失效：暂存当前模版与清单，再从底稿恢复占位；事务失败时先删新建文件再恢复暂存文件。
-  function stageBusinessTemplateReset(changes) {
-    if (!fs.existsSync(bidTemplateFieldsPath)) return;
+  // 重置商务模版填写状态与生成底稿；keepRulePage 为 true 时仅清理商务填写自身产物，保留已编制的规则表结果文件。
+  function stageBusinessTemplateReset(changes, { keepRulePage = false } = {}) {
+    if (!fs.existsSync(bidTemplateFieldsPath)) return false;
     const payload = readBidTemplateFields();
-    if (!hasBidTemplateFillValues(payload) && !fs.existsSync(rulePageTablesPath) && !fs.existsSync(bidTemplateBasePath)
-      && !(payload.chapters || []).some(chapter => chapter.generated)) return;
+    const hasGeneratedChapters = fs.existsSync(bidTemplateBasePath) || (payload.chapters || []).some(chapter => chapter.generated);
+    const hasRuleTables = !keepRulePage && fs.existsSync(rulePageTablesPath);
+    if (!hasBidTemplateFillValues(payload) && !hasGeneratedChapters && !hasRuleTables) return false;
     if (!fs.existsSync(bidTemplateBlankPath)) throw new Error('商务模版缺少空白底稿，请重新生成目录');
     try {
       stageContentFileRemoval(changes, bidTemplatePath);
       stageContentFileRemoval(changes, bidTemplateFieldsPath);
-      stageRulePageReset(changes);
+      if (!keepRulePage) stageRulePageReset(changes);
       stageContentFileRemoval(changes, bidTemplateBasePath);
     } catch (error) {
       throw toBidTemplateLockError(error);
@@ -1206,6 +1345,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     const extracted = withoutGeneratedTemplates(payload);
     const blankPayload = { ...extracted, fields: extracted.fields.map(withoutBidTemplateFillValues) };
     fs.writeFileSync(bidTemplateFieldsPath, `${JSON.stringify(blankPayload, null, 2)}\n`, 'utf-8');
+    return true;
   }
 
   function clearTenderSourceFiles(phase = 'technical-plan-reset') {
@@ -1787,6 +1927,8 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       bid_section_extraction_error: null,
       selected_section_id: null,
       selected_section_title: null,
+      dark_bid_mode: null,
+      dark_bid_source_hash: null,
     });
     notifyAgentWorkspaceChange({ force: true });
   }
@@ -1808,6 +1950,8 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       outline_word_control_snapshot_json: null,
       outline_project_name: null,
       outline_project_overview: null,
+      dark_bid_mode: null,
+      dark_bid_source_hash: null,
     });
     notifyAgentWorkspaceChange({ force: true });
   }
@@ -1816,10 +1960,8 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     clearDocumentAdjustment();
     stageContentWordRemoval(wordChanges);
     stageBusinessTemplateReset(wordChanges);
-    agentService.deletePersistentTask(ORIGINAL_RESTORATION_AGENT_TASK_KEY);
-    agentService.deletePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
-    agentService.deletePersistentTask(BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY);
-    agentService.deletePersistentTask(RULE_PAGE_AGENT_TASK_KEY);
+    clearContentPersistentTasks();
+    clearContentBodyDir();
     db.prepare("UPDATE technical_plan_outline_nodes SET content = '', updated_at = ?").run(now());
     db.prepare('DELETE FROM technical_plan_content_sections').run();
     db.prepare('DELETE FROM technical_plan_content_plans').run();
@@ -1869,7 +2011,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
   // AI 调整改变目录结构后使规则和页码失效，由调整结束后的重新编制补齐。
   function invalidateRulePage() {
     createContentWordTransaction(resetRulePageState)();
-    agentService.deletePersistentTask(RULE_PAGE_AGENT_TASK_KEY);
+    agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:rule-page`);
   }
 
   // 正文页“重新编制”单独运行时，目录变更和全局事实保存会清掉它正在写的结果与会话，须等编制结束；应用重启后中断的编制已转为 error。
@@ -2012,9 +2154,9 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     const removed = Object.keys(snapshot.nodes).filter(id => nextIds.has(id) && affectedIds.has(id));
     stageContentWordRemoval(changes, removed);
     if (removed.length) {
-      const workspaceDir = agentService.loadPersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY)?.paths.workspaceDir;
-      if (workspaceDir) {
-        for (const id of removed) stageContentFileRemoval(changes, path.join(workspaceDir, '正文', `${encodeURIComponent(id)}.html`));
+      const contentBodyDir = getTechnicalPlanContentBodyDir(app);
+      for (const id of removed) {
+        stageContentFileRemoval(changes, path.join(contentBodyDir, '正文', `${encodeURIComponent(id)}.html`));
       }
     }
   }
@@ -2053,6 +2195,8 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     if (hasOwn(partial, 'bidSections')) metaUpdates.bid_sections_json = jsonOrNull(normalizeBidSections(partial.bidSections));
     if (hasOwn(partial, 'bidSectionExtractionStatus')) metaUpdates.bid_section_extraction_status = normalizeBidSectionExtractionStatus(partial.bidSectionExtractionStatus);
     if (hasOwn(partial, 'bidSectionExtractionError')) metaUpdates.bid_section_extraction_error = partial.bidSectionExtractionError ? String(partial.bidSectionExtractionError) : null;
+    if (hasOwn(partial, 'darkBidMode')) metaUpdates.dark_bid_mode = normalizeDarkBidMode(partial.darkBidMode);
+    if (hasOwn(partial, 'darkBidSourceHash')) metaUpdates.dark_bid_source_hash = partial.darkBidSourceHash ? String(partial.darkBidSourceHash) : null;
     if (hasOwn(partial, 'outlineMode')) generationConfigPatch.outlineMode = partial.outlineMode;
     if (hasOwn(partial, 'outlineExpansionMode')) generationConfigPatch.outlineExpansionMode = partial.outlineExpansionMode;
     if (hasOwn(partial, 'globalFactsMode')) generationConfigPatch.globalFactsMode = partial.globalFactsMode;
@@ -2146,6 +2290,19 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       importedAt: meta.original_plan_imported_at || undefined,
       updatedAt: meta.updated_at,
     } : null;
+    const pricedBoqFile = meta.priced_boq_markdown_path ? {
+      fileName: meta.priced_boq_file_name || '已标价工程量清单',
+      markdownPath: meta.priced_boq_markdown_path,
+      markdownChars: Number(meta.priced_boq_markdown_chars || 0),
+      contentHash: meta.priced_boq_markdown_hash || '',
+      parserLabel: meta.priced_boq_parser_label || undefined,
+      sourcePath: meta.priced_boq_source_path || undefined,
+      sourceKind: meta.priced_boq_source_kind === 'pdf' || meta.priced_boq_source_kind === 'docx'
+        ? meta.priced_boq_source_kind
+        : undefined,
+      importedAt: meta.priced_boq_imported_at || undefined,
+      updatedAt: meta.updated_at,
+    } : null;
     const bidTemplateExists = fs.existsSync(bidTemplatePath) && fs.existsSync(bidTemplateFieldsPath);
 
     return {
@@ -2155,6 +2312,13 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       tenderFile,
       tenderFiles,
       originalPlanFile,
+      pricedBoqFile,
+      darkBidMode: normalizeDarkBidMode(meta.dark_bid_mode)
+        && Boolean(meta.tender_markdown_hash)
+        && meta.dark_bid_source_hash === meta.tender_markdown_hash
+        ? normalizeDarkBidMode(meta.dark_bid_mode)
+        : null,
+      darkBidSourceHash: meta.dark_bid_source_hash || null,
       projectOverview: bidAnalysisTasks.projectOverview?.status === 'success' ? bidAnalysisTasks.projectOverview.content : '',
       techRequirements: bidAnalysisTasks.techRequirements?.status === 'success' ? bidAnalysisTasks.techRequirements.content : '',
       bidAnalysisMode,
@@ -2183,8 +2347,10 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       contentGenerationOptions: generationConfig.contentGenerationOptions,
       contentGenerationRuntime: safeJsonParse(meta.content_generation_runtime_json, undefined),
       bidTemplateExists,
-      // 正文页据此判断非 AI 小节是否有可预览的商务模版章节。
-      bidTemplateChapterIds: bidTemplateExists ? (readBidTemplateFields().chapters || []).map(chapter => chapter.id).filter(Boolean) : [],
+      // 正文页据此判断非纯 HTML 小节是否有可预览的有效商务模版章节。
+      bidTemplateChapterIds: bidTemplateExists
+        ? collectActiveBidTemplateChapterIds(readBidTemplateFields(), outlineData?.outline)
+        : [],
       contentGenerationSections: loadContentSections(outlineData),
       contentGenerationPlans: loadContentPlans(),
       outlineData,
@@ -2328,13 +2494,18 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       const rowsBeforeSave = flattenOutlineItems(outlineData?.outline || []);
       const previousParents = new Set(Object.values(snapshot.nodes).map(node => node.parentId).filter(Boolean));
       const nextParents = new Set(rowsBeforeSave.map(row => row.parent_node_id).filter(Boolean));
+      const activeChapterIds = new Set(getActiveBidTemplateChapterIds(outlineData?.outline));
+      const isTrackableBodyOrPendingRow = (row) => (
+        isEffectiveHtmlBodyLeaf({ id: row.node_id, content_mode: row.content_mode }, activeChapterIds)
+        || row.content_mode === 'unclassified'
+      );
       const newLeafIds = [];
       for (const row of rowsBeforeSave) {
         const id = row.node_id;
         const wasBranch = previousParents.has(id);
         const isBranch = nextParents.has(row.node_id);
         if (wasBranch !== isBranch && snapshot.nodes[id]) affectedIds.add(id);
-        if (!isBranch && isHtmlBodyMode(row.content_mode) && (!snapshot.nodes[id] || wasBranch)) newLeafIds.push(row.node_id);
+        if (!isBranch && isTrackableBodyOrPendingRow(row) && (!snapshot.nodes[id] || wasBranch)) newLeafIds.push(row.node_id);
       }
       const outlineToSave = buildOutlineWithPersistedContent(outlineData, { snapshot, affectedIds, clearAll });
       const nextIds = new Set(flattenOutlineItems(outlineToSave?.outline || []).map(row => row.node_id));
@@ -2355,11 +2526,19 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
           direct_generation_item_ids: survivingIds(previousRuntime.direct_generation_item_ids),
           pending_item_ids: survivingIds(previousRuntime.pending_item_ids),
         };
-        const leafIds = new Set(rowsBeforeSave.filter(row => !nextParents.has(row.node_id) && isHtmlBodyMode(row.content_mode)).map(row => row.node_id));
+        const leafIds = new Set(rowsBeforeSave.filter(row => !nextParents.has(row.node_id) && isTrackableBodyOrPendingRow(row)).map(row => row.node_id));
         const keepLeafIds = ids => [...new Set(ids)].filter(id => leafIds.has(id));
         const keepResult = id => leafIds.has(id) && !affectedIds.has(id);
+        const retainedFacts = Object.fromEntries(
+          Object.entries(previousRuntime.runtimeFacts || {}).filter(([, fact]) => !fact?.sourceNodeId || keepResult(fact.sourceNodeId)),
+        );
         updateMeta({ content_generation_runtime_json: clearAll ? null : JSON.stringify({
+          version: 2,
           generation_started: generationStarted,
+          mode: 'normal',
+          restored_original_source_hash: previousRuntime.restored_original_source_hash || '',
+          tasks: [],
+          runtimeFacts: retainedFacts,
           section_words: Object.fromEntries(Object.entries(previousRuntime.section_words || {}).filter(([id]) => keepResult(id))),
           ...(previousRuntime.html_output ? { html_output: {
             ...previousRuntime.html_output,
@@ -2374,13 +2553,15 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       }
     });
     transaction();
-    if (invalidatesRulePage) agentService.deletePersistentTask(RULE_PAGE_AGENT_TASK_KEY);
+    if (invalidatesRulePage) agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:rule-page`);
     if (invalidatesContentTask) {
-      agentService.deletePersistentTask(ORIGINAL_RESTORATION_AGENT_TASK_KEY);
+      agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}flow:restore`);
       if (clearAll) {
         clearDocumentAdjustment();
-        agentService.deletePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
-        agentService.deletePersistentTask(BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY);
+        clearContentPersistentTasks();
+        clearContentBodyDir();
+      } else {
+        cleanupOrphanContentBodyImages();
       }
       cleanupOriginalImageBatches();
     }
@@ -2393,6 +2574,99 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       contentGenerationRuntime: savedContentRuntime,
       contentGenerationSections: loadContentSections(savedOutlineData),
       contentGenerationPlans: loadContentPlans(),
+    };
+  }
+
+  // 原子写回待分类节点的正式分类、应答依据与原文格式位置，不清除既有小节正文。
+  function applyClassifiedOutlineNodes(classifiedItems = [], { appendixSpecsPatch } = {}) {
+    const items = Array.isArray(classifiedItems) ? classifiedItems : [];
+    let shouldClearRulePageSession = false;
+    const transaction = createContentWordTransaction((wordChanges) => {
+      assertOutlineMutationAllowed('edit');
+      const updateClassification = db.prepare(`
+        UPDATE technical_plan_outline_nodes
+        SET content_mode = @content_mode, rule_basis = @rule_basis, updated_at = @updated_at
+        WHERE node_id = @node_id
+      `);
+      const timestamp = now();
+      for (const entry of items) {
+        const ruleBasis = entry.content_mode === 'rule-page' && ['technical', 'business', 'both'].includes(entry.rule_basis)
+          ? entry.rule_basis
+          : null;
+        updateClassification.run({
+          node_id: entry.node_id,
+          content_mode: entry.content_mode,
+          rule_basis: ruleBasis,
+          updated_at: timestamp,
+        });
+      }
+
+      const outlineTask = loadTask('outline-generation');
+      if (outlineTask) {
+        const prevStats = outlineTask.stats || {};
+        const nextFormatSources = { ...(prevStats.format_sources || {}) };
+        const noFormatSet = new Set(Array.isArray(prevStats.no_format_node_ids) ? prevStats.no_format_node_ids : []);
+        for (const entry of items) {
+          if (entry.source) {
+            nextFormatSources[entry.node_id] = entry.source;
+            noFormatSet.delete(entry.node_id);
+          } else if (entry.source === null) {
+            delete nextFormatSources[entry.node_id];
+            noFormatSet.add(entry.node_id);
+          }
+        }
+        saveTask('outline-generation', {
+          ...outlineTask,
+          stats: {
+            ...prevStats,
+            format_sources: nextFormatSources,
+            no_format_node_ids: [...noFormatSet],
+          },
+        });
+      }
+
+      const currentOutlineData = loadOutlineData(readMetaRow());
+      const activeChapterIds = new Set(getActiveBidTemplateChapterIds(currentOutlineData?.outline));
+      const trackableLeafIds = new Set(
+        collectLeafItems(currentOutlineData?.outline || [])
+          .filter((leaf) => isEffectiveHtmlBodyLeaf(leaf, activeChapterIds) || leaf.content_mode === 'unclassified')
+          .map((leaf) => leaf.id),
+      );
+      const previousRuntime = safeJsonParse(readMetaRow().content_generation_runtime_json, null);
+      if (previousRuntime && typeof previousRuntime === 'object') {
+        const nextRuntime = {
+          ...previousRuntime,
+          ...(Array.isArray(previousRuntime.direct_generation_item_ids)
+            ? { direct_generation_item_ids: previousRuntime.direct_generation_item_ids.filter((id) => trackableLeafIds.has(id)) }
+            : {}),
+          ...(Array.isArray(previousRuntime.pending_item_ids)
+            ? { pending_item_ids: previousRuntime.pending_item_ids.filter((id) => trackableLeafIds.has(id)) }
+            : {}),
+        };
+        updateMeta({ content_generation_runtime_json: JSON.stringify(nextRuntime) });
+      }
+
+      if (items.length > 0) {
+        resetRulePageState(wordChanges);
+        shouldClearRulePageSession = true;
+      }
+
+      if (appendixSpecsPatch && typeof appendixSpecsPatch === 'object' && Object.keys(appendixSpecsPatch).length > 0) {
+        writeAppendixSpecs({
+          ...readAppendixSpecs(),
+          ...appendixSpecsPatch,
+        });
+      }
+    });
+    transaction();
+    if (shouldClearRulePageSession) {
+      agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:rule-page`);
+    }
+    const updatedMeta = readMetaRow();
+    return {
+      outlineData: loadOutlineData(updatedMeta),
+      outlineGenerationTask: loadTask('outline-generation'),
+      contentGenerationRuntime: safeJsonParse(updatedMeta.content_generation_runtime_json, undefined),
     };
   }
 
@@ -2707,8 +2981,8 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
         });
       });
       transaction();
-      agentService.deletePersistentTask(ORIGINAL_RESTORATION_AGENT_TASK_KEY);
-      agentService.deletePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
+      agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}flow:restore`);
+      agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:ai-generate`);
       cleanupOriginalImageBatches();
       return {
         success: true,
@@ -2743,10 +3017,212 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     if (fs.existsSync(filePath)) {
       fs.rmSync(filePath, { force: true });
     }
-    agentService.deletePersistentTask(ORIGINAL_RESTORATION_AGENT_TASK_KEY);
-    agentService.deletePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
+    agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}flow:restore`);
+    agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:ai-generate`);
     cleanupOriginalImageBatches();
     return { success: true, message: '已移除原方案' };
+  }
+
+  /** 读取已上传的已标价工程量清单解析 Markdown 正文。 */
+  function readPricedBoqMarkdown() {
+    const meta = ensureMetaRow();
+    if (!meta.priced_boq_markdown_path) return '';
+    const fullPath = resolveMarkdownPath(meta.priced_boq_markdown_path);
+    return fs.existsSync(fullPath) ? fs.readFileSync(fullPath, 'utf8') : '';
+  }
+
+  /** 获取已上传的已标价工程量清单原件副本信息（供 PDF 转高清图与 Word 原样合并使用）。 */
+  function getPricedBoqSourceInfo() {
+    const meta = ensureMetaRow();
+    if (!meta.priced_boq_markdown_path || !meta.priced_boq_source_path) return null;
+    const absoluteSourcePath = resolveMarkdownPath(meta.priced_boq_source_path);
+    if (!fs.existsSync(absoluteSourcePath)) return null;
+    return {
+      fileName: meta.priced_boq_file_name || '已标价工程量清单',
+      sourceKind: meta.priced_boq_source_kind === 'pdf' ? 'pdf' : 'docx',
+      relativeSourcePath: meta.priced_boq_source_path,
+      absoluteSourcePath,
+      markdown: readPricedBoqMarkdown(),
+    };
+  }
+
+  /** 变更已上传《已标价工程量清单》时，仅使 priced-boq 小节与商务模版报价回填失效，保留其余已完成正文小节。 */
+  function invalidatePricedBoqAndBusinessFill(wordChanges) {
+    const boqIds = db.prepare("SELECT node_id FROM technical_plan_outline_nodes WHERE content_mode = 'priced-boq'").all()
+      .map(row => row.node_id)
+      .filter(Boolean);
+    if (boqIds.length) {
+      const ts = now();
+      const clearNode = db.prepare("UPDATE technical_plan_outline_nodes SET content = '', updated_at = ? WHERE node_id = ?");
+      const deleteSec = db.prepare('DELETE FROM technical_plan_content_sections WHERE node_id = ?');
+      const deletePlan = db.prepare('DELETE FROM technical_plan_content_plans WHERE node_id = ?');
+      for (const id of boqIds) {
+        clearNode.run(ts, id);
+        deleteSec.run(id);
+        deletePlan.run(id);
+      }
+      stageContentWordRemoval(wordChanges, boqIds);
+      const contentBodyDir = getTechnicalPlanContentBodyDir(app);
+      for (const id of boqIds) {
+        stageContentFileRemoval(wordChanges, path.join(contentBodyDir, '正文', `${encodeURIComponent(id)}.html`));
+      }
+    }
+    stageBusinessTemplateReset(wordChanges);
+    const runtime = safeJsonParse(readMetaRow().content_generation_runtime_json, null);
+    if (runtime && typeof runtime === 'object') {
+      const { locked_bid_total: _locked, business_fill: _bf, rule_page: _rp, ...rest } = runtime;
+      if (rest.runtimeFacts && typeof rest.runtimeFacts === 'object') {
+        const nextFacts = { ...rest.runtimeFacts };
+        delete nextFacts.bid_total_amount;
+        rest.runtimeFacts = nextFacts;
+      }
+      if (rest.section_words && typeof rest.section_words === 'object') {
+        const nextWords = { ...rest.section_words };
+        for (const id of boqIds) delete nextWords[id];
+        rest.section_words = nextWords;
+      }
+      if (rest.html_output?.word_sections) {
+        const boqSet = new Set(boqIds);
+        rest.html_output = {
+          ...rest.html_output,
+          word_sections: rest.html_output.word_sections.filter(ws => !boqSet.has(ws.section_id)),
+        };
+      }
+      if (rest.generation_started && boqIds.length) {
+        rest.pending_item_ids = [...new Set([...(rest.pending_item_ids || []), ...boqIds])];
+      }
+      if (Array.isArray(rest.tasks)) {
+        rest.tasks = rest.tasks.filter(t => (
+          t?.outputKind !== 'business-template'
+          && t?.outputKind !== 'rule-table'
+          && !['cat:priced-boq', 'cat:template-fill', 'cat:rule-page', 'flow:business-render'].includes(t?.taskId)
+        ));
+      }
+      updateMeta({ content_generation_runtime_json: Object.keys(rest).length ? JSON.stringify(rest) : null });
+    }
+  }
+
+  /** 导入或替换投标人已标价工程量清单（仅支持 .pdf / .docx / .doc），全链路接入 beforeCommit 取消等待与可回滚文件事务。 */
+  async function importPricedBoqDocument(filePaths, options = {}) {
+    if (!fileService?.importTechnicalPlanDocument) {
+      throw new Error('文件导入服务尚未初始化');
+    }
+    const result = await fileService.importTechnicalPlanDocument('已标价工程量清单', {
+      filePaths,
+      allowedExtensions: ['.pdf', '.docx', '.doc'],
+      assetScopePrefix: 'technical-plan-priced-boq',
+    });
+    if (!result?.success || !result.file_content) {
+      return {
+        success: false,
+        message: result?.message || '未导入文件',
+        markdown: '',
+      };
+    }
+
+    const doc = result.documents?.[0] || {};
+    const sourcePath = doc.source_path;
+    const ext = path.extname(sourcePath || result.file_name || '').toLowerCase();
+    const markdown = String(result.file_content || '').trim();
+    const fileName = result.file_name || '已标价工程量清单';
+    const parserLabel = result.parser_label || null;
+    const targetDir = path.dirname(pricedBoqMarkdownPath);
+    const stamp = `${Date.now()}-${crypto.randomUUID()}`;
+    const tempMdPath = path.join(targetDir, `priced-boq-${stamp}.tmp.md`);
+    const sourceKind = ext === '.pdf' ? 'pdf' : 'docx';
+    const targetSourceRelPath = sourceKind === 'pdf' ? pricedBoqPdfRelativePath : pricedBoqDocxRelativePath;
+    const targetSourceAbsPath = sourceKind === 'pdf' ? pricedBoqPdfPath : pricedBoqDocxPath;
+    const tempSourcePath = path.join(targetDir, `priced-boq-source-${stamp}.tmp`);
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(tempMdPath, `${markdown}\n`, 'utf-8');
+
+    try {
+      if (ext === '.pdf') {
+        copyFileToWorkspaceSync(sourcePath, tempSourcePath);
+      } else if (ext === '.doc') {
+        const { withLegacyWordDocxFile } = await import('./doc2markdown/convert.mjs');
+        await withLegacyWordDocxFile(sourcePath, async (convertedDocxPath) => {
+          copyFileToWorkspaceSync(convertedDocxPath, tempSourcePath);
+        });
+      } else {
+        copyFileToWorkspaceSync(sourcePath, tempSourcePath);
+      }
+
+      await runBeforeCommit(options.beforeCommit);
+
+      const timestamp = now();
+      const transaction = createContentWordTransaction((wordChanges) => {
+        stageContentFileRemoval(wordChanges, pricedBoqMarkdownPath);
+        stageContentFileRemoval(wordChanges, pricedBoqPdfPath);
+        stageContentFileRemoval(wordChanges, pricedBoqDocxPath);
+
+        fs.renameSync(tempSourcePath, targetSourceAbsPath);
+        wordChanges.created.push(targetSourceAbsPath);
+        fs.renameSync(tempMdPath, pricedBoqMarkdownPath);
+        wordChanges.created.push(pricedBoqMarkdownPath);
+
+        invalidatePricedBoqAndBusinessFill(wordChanges);
+        updateMeta({
+          priced_boq_file_name: fileName,
+          priced_boq_markdown_path: pricedBoqMarkdownRelativePath,
+          priced_boq_markdown_hash: stableHash(markdown),
+          priced_boq_markdown_chars: markdown.length,
+          priced_boq_parser_label: parserLabel || null,
+          priced_boq_source_path: targetSourceRelPath,
+          priced_boq_source_kind: sourceKind,
+          priced_boq_imported_at: timestamp,
+        });
+      });
+      transaction();
+      agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:priced-boq`);
+      agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:template-fill`);
+      agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:rule-page`);
+      for (const adaptiveMode of ADAPTIVE_BUSINESS_CONTENT_MODES) {
+        agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:${adaptiveMode}`);
+      }
+      cleanupOrphanContentBodyImages();
+      return {
+        success: true,
+        message: result.message || '已标价工程量清单已导入',
+        markdown,
+      };
+    } catch (error) {
+      if (fs.existsSync(tempMdPath)) fs.rmSync(tempMdPath, { force: true });
+      if (fs.existsSync(tempSourcePath)) fs.rmSync(tempSourcePath, { force: true });
+      throw error;
+    }
+  }
+
+  /** 移除已上传的已标价工程量清单文件（接入 beforeCommit 取消等待与可回滚文件事务）。 */
+  async function removePricedBoqDocument(options = {}) {
+    const meta = ensureMetaRow();
+    if (!meta.priced_boq_markdown_path) {
+      return { success: true, message: '当前没有已上传的已标价工程量清单' };
+    }
+    await runBeforeCommit(options.beforeCommit);
+    const mdFullPath = resolveMarkdownPath(meta.priced_boq_markdown_path);
+    const transaction = createContentWordTransaction((wordChanges) => {
+      stageContentFileRemoval(wordChanges, mdFullPath);
+      stageContentFileRemoval(wordChanges, pricedBoqPdfPath);
+      stageContentFileRemoval(wordChanges, pricedBoqDocxPath);
+      invalidatePricedBoqAndBusinessFill(wordChanges);
+      updateMeta({
+        priced_boq_file_name: null,
+        priced_boq_markdown_path: null,
+        priced_boq_markdown_hash: null,
+        priced_boq_markdown_chars: 0,
+        priced_boq_parser_label: null,
+        priced_boq_source_path: null,
+        priced_boq_source_kind: null,
+        priced_boq_imported_at: null,
+      });
+    });
+    transaction();
+    agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:priced-boq`);
+    agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:template-fill`);
+    agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:rule-page`);
+    cleanupOrphanContentBodyImages();
+    return { success: true, message: '已移除已标价工程量清单' };
   }
 
   function saveTenderMarkdownAndState(markdown, { fileName, parserLabel, message, selectedSection, fallbackToLocal, resetOriginal, sourceFiles }) {
@@ -2873,6 +3349,10 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     removeTenderDocument,
     importOriginalPlanDocument,
     removeOriginalPlanDocument,
+    importPricedBoqDocument,
+    removePricedBoqDocument,
+    readPricedBoqMarkdown,
+    getPricedBoqSourceInfo,
     prepareBidSectionExtraction,
     selectBidSection,
     readTenderMarkdown,
@@ -2893,19 +3373,41 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
     updateStep,
     setAgentWorkspaceChangeListener,
     saveBidAnalysisConfig,
+    // 保存当前投标范围工作副本的暗标自动识别结论与来源哈希。
+    saveDarkBidDetection({ darkBidMode, darkBidSourceHash } = {}) {
+      const normalizedMode = normalizeDarkBidMode(darkBidMode);
+      const normalizedHash = normalizedMode && darkBidSourceHash ? String(darkBidSourceHash) : null;
+      updateMeta({
+        dark_bid_mode: normalizedMode,
+        dark_bid_source_hash: normalizedHash,
+      });
+      return { darkBidMode: normalizedMode, darkBidSourceHash: normalizedHash };
+    },
     saveOutline,
+    applyClassifiedOutlineNodes,
     saveGlobalFacts,
     saveContentGenerationOptions,
     clearBidTemplate,
+    resetBidTemplateAndBusinessState,
     clearDocumentAdjustment,
     enableDocumentAdjustment,
     isDocumentAdjustmentEnabled,
     invalidateRulePage,
     readDocumentAdjustmentTask: () => loadTask('bid-document-adjustment'),
+    // 正文生成阶段唯一共享正式产物目录（正文 HTML、图片、绘图源码与专项数据 JSON）。
+    getContentBodyDir() {
+      return getTechnicalPlanContentBodyDir(app);
+    },
+    clearContentPersistentTasks,
+    clearContentBodyDir,
+    cleanupOrphanContentBodyImages,
     // 正文 Word 直接保存到技术方案业务目录，独立于 Agent 会话。
     getContentWordOutputDir() {
       return getTechnicalPlanDir(app);
     },
+    createContentWordTransaction,
+    stageContentFileRemoval,
+    stageContentWordRemoval,
     listTenderSourceDocxRelativePaths() {
       return loadTenderSourceFiles()
         .map((file) => String(file.sourceDocxPath || '').trim())
@@ -2942,6 +3444,8 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       return fs.existsSync(bidTemplateBasePath) ? bidTemplateBaseRelativePath : bidTemplateBlankRelativePath;
     },
     readBidTemplateFields,
+    writeBidTemplateFieldsPayload,
+    getActiveBidTemplateChapterIds,
     ensureBidTemplateBlank,
     saveBidTemplateFieldValues,
     readRulePageTables,
@@ -2957,7 +3461,7 @@ function createTechnicalPlanStore({ app, db, fileService, agentService, taskLogS
       updateMeta({ content_generation_runtime_json: JSON.stringify(runtime) });
       return runtime;
     },
-    resetBusinessTemplateFill: createContentWordTransaction(changes => stageBusinessTemplateReset(changes)),
+    resetBusinessTemplateFill: createContentWordTransaction(changes => stageBusinessTemplateReset(changes, { keepRulePage: true })),
     hasBidTemplate() {
       return fs.existsSync(bidTemplatePath) && fs.existsSync(bidTemplateFieldsPath);
     },

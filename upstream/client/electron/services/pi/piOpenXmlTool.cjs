@@ -23,6 +23,8 @@ const OPENXML_ENVIRONMENT_ERROR_CODE = 'OPENXML_ENVIRONMENT';
 const REPEATED_FAILURE_LIMIT = 3;
 // 审阅效果正文后修改并重新应用的建议上限，达到后提示直接确认，不强制。
 const REVIEW_APPLY_LIMIT = 3;
+// 直接随工具结果内联返回效果正文的字符上限（单组与分组共用），超长章节改由 Agent 分段读取文件。
+const INLINE_PREVIEW_MAX_CHARS = 40000;
 const ACTION_LABELS = {
   [LIST_BLOCKS_ACTION]: '读取招标原文结构',
   [EXTRACT_CHAPTERS_ACTION]: '抽取投标模版章节',
@@ -30,7 +32,7 @@ const ACTION_LABELS = {
   [APPLY_TEMPLATE_FIELDS_ACTION]: '写入字段',
   [CONFIRM_TEMPLATE_FIELDS_ACTION]: '确认模版',
 };
-const CLASSIFICATION_FILE_DESCRIPTION = 'apply-template-fields 必填，当前工作区内的分类 JSON 文件路径。顶层为 fields 和 ignored_candidate_ids 数组，可选 positions、removals、headings、repeats 和 boundary_issues 数组；fields 每项是一个字段，包含 name、subject、fill_by（ai、manual 或 rule）和 candidate_ids（该字段全部位置的候选或补充位置 id），可选 instruction，附件需要多张图片时用 parts 拆分（各部分不同主体或填写方式时可在部分上写 subject、fill_by），字段名在文件中唯一；positions 每项包含 id、at（投标模版正文中的定位号）、op（insert、span、choose、attachment 或 table），按 op 填写 before、after、text、options；removals 每项包含 at、text，可选 before、after 和 kind（标题原编号/附件号填 heading-number，其余省略）；headings 每项包含 chapter_id 和 at（定位号或 null）；repeats 每项包含 entries（至少两条，每条 from 和可选 to 为首末段落定位号）。';
+const CLASSIFICATION_FILE_DESCRIPTION = 'apply-template-fields 必填，当前工作区内的分类 JSON 文件路径。顶层为 fields 和 ignored_candidate_ids 数组，可选 positions、removals、headings、repeats 和 boundary_issues 数组；fields 每项是一个字段，包含 name、subject、fill_by（ai、manual 或 rule）和 candidate_ids（该字段全部位置的候选或补充位置 id），可选 instruction，仅当单个附件位置内需连续放入多张图片时才用 parts 拆分（每个 candidate_id 位置都会插入全部 parts；模版已分设独立单图位置的各建独立字段，各部分不同主体或填写方式时可在部分上写 subject、fill_by），字段名在文件中唯一；positions 每项包含 id、at（投标模版正文中的定位号）、op（insert、span、choose、attachment 或 table），按 op 填写 before、after、text、options；removals 每项包含 at、text，可选 before、after 和 kind（标题原编号/附件号填 heading-number，其余省略）；headings 每项包含 chapter_id 和 at（定位号或 null）；repeats 每项包含 entries（至少两条，每条 from 和可选 to 为首末段落定位号）。';
 const TEMPLATE_FIELD_CLASSIFICATION_SCHEMA = {
   type: 'object',
   required: ['fields', 'ignored_candidate_ids'],
@@ -383,8 +385,8 @@ function describeTool(actions, scoped) {
   }
   if (actions.includes(APPLY_TEMPLATE_FIELDS_ACTION)) {
     parts.push(scoped
-      ? 'apply-template-fields 只传 fields_file，按本组章节校验分类，成功后写出只含本组章节的投标模版效果.txt；'
-      : 'apply-template-fields 只传 fields_file，按分类写入 Word 内容控件，成功后写出投标模版效果.txt；');
+      ? 'apply-template-fields 只传 fields_file，按本组章节校验分类，成功后写出只含本组章节的投标模版效果.txt 并在体积适中时在 preview_text 中直接提供效果正文；'
+      : 'apply-template-fields 只传 fields_file，按分类写入 Word 内容控件，成功后写出投标模版效果.txt 并在体积适中时在 preview_text 中直接返回效果正文；');
     parts.push('审阅无误后调用 confirm-template-fields 结束；失败时编辑分类文件后重新提交路径，不要在工具参数里重复输出字段清单。');
   }
   return parts.join('');
@@ -568,16 +570,28 @@ function createPiOpenXmlTool({
           lastApplied = { path: classificationPath, content: classificationContent };
           appliedCount += 1;
           const scopeNote = scoped ? '（只含本组章节）' : '';
-          return createToolResult({
+          const inlinePreview = result.previewText.length <= INLINE_PREVIEW_MAX_CHARS;
+          const summaryPayload = {
             ok: true,
             action,
             preview_path: AGENT_TEMPLATE_PREVIEW_FILE,
             ...(scoped ? {} : { file_path: AGENT_TEMPLATE_FIELDS_FILE, template_file_path: AGENT_TEMPLATE_FILE, output: result.output }),
             field_count: result.fieldCount,
-            message: appliedCount >= REVIEW_APPLY_LIMIT
-              ? `已按分类写出 ${AGENT_TEMPLATE_PREVIEW_FILE}${scopeNote}，已修改应用 ${appliedCount} 次：只剩明显错误时再修改，否则直接调用 confirm-template-fields 确认。`
-              : `已按分类写出 ${AGENT_TEMPLATE_PREVIEW_FILE}${scopeNote}。请通读并审阅导出效果，有问题修改分类文件后重新应用，确认无误后调用 confirm-template-fields。`,
-          });
+          };
+          const message = appliedCount >= REVIEW_APPLY_LIMIT
+            ? `已按分类写出 ${AGENT_TEMPLATE_PREVIEW_FILE}${scopeNote}${inlinePreview ? '（完整内容已在 preview_text 中直接返回，无需再调用 read 读取）' : ''}，已修改应用 ${appliedCount} 次：只剩明显错误时再修改，否则直接调用 confirm-template-fields 确认。`
+            : inlinePreview
+              ? `已按分类写出 ${AGENT_TEMPLATE_PREVIEW_FILE}${scopeNote}，完整内容已在 preview_text 中直接返回（无需再调用 read 读取）。请直接逐章审阅导出效果，有问题修改分类文件后重新应用，确认无误后直接调用 confirm-template-fields。`
+              : `已按分类写出 ${AGENT_TEMPLATE_PREVIEW_FILE}${scopeNote}。请通读并审阅导出效果，有问题修改分类文件后重新应用，确认无误后调用 confirm-template-fields。`;
+          return createToolResult(
+            {
+              ...summaryPayload,
+              ...(inlinePreview ? { preview_text: result.previewText } : {}),
+              message,
+            },
+            false,
+            { ...summaryPayload, preview_inlined: inlinePreview },
+          );
         }
 
         if (action === CONFIRM_TEMPLATE_FIELDS_ACTION) {

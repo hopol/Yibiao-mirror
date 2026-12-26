@@ -2,12 +2,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { load } = require('cheerio');
-const { adjustmentSections, CONTENT_TASK_KEY } = require('./bidDocumentAdjustmentContext.cjs');
-const { countHtmlWords } = require('./contentGenerationWordTools.cjs');
-const { convertContentSections } = require('./contentGenerationOutput.cjs');
+const { adjustmentSections } = require('./bidDocumentAdjustmentContext.cjs');
+const { countHtmlWords } = require('./contentTools/htmlWordAdjusterTool.cjs');
+const { convertContentSections } = require('./contentTools/openxmlHtmlDocxConverterTool.cjs');
 const { findHtmlStructureIssues } = require('../utils/htmlStructure.cjs');
-const { renderBusinessTemplate, summarizeFillStats, loadBusinessFillScope } = require('./businessTemplateFillTask.cjs');
-const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
+const { renderBusinessTemplate, summarizeFillStats, loadBusinessFillScope } = require('./contentTools/openxmlBusinessTemplateTool.cjs');
+const { isEffectiveHtmlBodyLeaf } = require('./technicalPlanOutline.cjs');
 
 // 内容指纹也覆盖图片字节；不保存正式文件的副本。
 function fileHash(file) {
@@ -25,12 +25,13 @@ function outlineStructureKey(items = [], parent = '') {
 }
 
 // 读取当前正式状态和引用资源，给提交、异常收尾及中断恢复共用。
-function captureAdjustmentState(workspaceStore, agentService) {
+function captureAdjustmentState(workspaceStore) {
   const plan = workspaceStore.loadTechnicalPlan();
-  const bodyDir = agentService.loadPersistentTask(CONTENT_TASK_KEY)?.paths.workspaceDir;
+  const candidateBodyDir = workspaceStore.getContentBodyDir();
+  const bodyDir = fs.existsSync(candidateBodyDir) ? candidateBodyDir : '';
   const files = {};
   const sections = adjustmentSections(plan.outlineData?.outline);
-  for (const section of sections.filter(item => isHtmlBodyMode(item.content_mode))) {
+  for (const section of sections.filter(item => isEffectiveHtmlBodyLeaf(item, plan.bidTemplateChapterIds))) {
     if (!bodyDir) continue;
     const file = path.join(bodyDir, section.file);
     files[file] = fileHash(file);
@@ -71,7 +72,7 @@ async function synchronizeAdjustment({ workspaceStore, agentService, openXmlHelp
     content_revision: revision, updated_at: new Date().toISOString() };
   const states = { ...plan.contentGenerationSections };
   const changedSections = after.sections.filter(section => {
-    if (!isHtmlBodyMode(section.content_mode) || !after.bodyDir) return false;
+    if (!isEffectiveHtmlBodyLeaf(section, plan.bidTemplateChapterIds) || !after.bodyDir) return false;
     const file = path.join(after.bodyDir, section.file);
     if (changed.has(file)) return true;
     if (!fs.existsSync(file)) return false;
@@ -107,7 +108,7 @@ async function synchronizeAdjustment({ workspaceStore, agentService, openXmlHelp
       file: section.file, words: runtime.section_words[section.id] });
   }
   const currentIds = new Set(after.sections.map(section => section.id));
-  const htmlIds = new Set(after.sections.filter(section => isHtmlBodyMode(section.content_mode)).map(section => section.id));
+  const htmlIds = new Set(after.sections.filter(section => isEffectiveHtmlBodyLeaf(section, plan.bidTemplateChapterIds)).map(section => section.id));
   const aiIds = new Set(after.sections.filter(section => section.content_mode === 'ai-generate').map(section => section.id));
   for (const id of Object.keys(runtime.section_words)) if (!htmlIds.has(id)) delete runtime.section_words[id];
   for (const id of Object.keys(states)) if (!currentIds.has(id)) delete states[id];

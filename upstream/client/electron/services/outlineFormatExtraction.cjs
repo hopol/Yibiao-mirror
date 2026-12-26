@@ -4,7 +4,13 @@ const cheerio = require('cheerio');
 const { numberMarkdownLines } = require('../utils/markdownLineView.cjs');
 const { buildBidSectionContextHint } = require('../utils/bidSectionContext.cjs');
 const { AGENT_BLOCKS_FILE, readTenderBlockOutline } = require('./pi/piOpenXmlTool.cjs');
-const { collectOutlineLeaves, isHtmlBodyMode, numberOutline } = require('./technicalPlanOutline.cjs');
+const {
+  APPENDIX_SPEC_CONTENT_MODES,
+  collectOutlineLeaves,
+  isAutoFillTemplateMode,
+  isHtmlBodyMode,
+  numberOutline,
+} = require('./technicalPlanOutline.cjs');
 
 // 完整投标文件和商务标独立成册的一级目录依据：招标文件格式章节，或找不到格式章节时的响应文件要求。
 const FORMAT_TEMPLATE_BASIS = 'format-template';
@@ -13,18 +19,37 @@ const OUTLINE_BASES = [FORMAT_TEMPLATE_BASIS, RESPONSE_REQUIREMENTS_BASIS];
 const MARKDOWN_STRUCTURE_FILE = '招标原文（带行号）.md';
 // 原文位置和“中标后使用”只在一级目录确认阶段使用，进入后续阶段前去掉。
 const SELECTION_ONLY_FIELDS = ['source', 'post_award'];
-// 标题核对取起始位置后的前几个非空块，兼容“附件N”与标题分两段的写法。
-const TITLE_CHECK_UNIT_COUNT = 3;
+// 标题核对取条目起始位置后的前几个非空块，兼容标题前有独立附件号、格式编号以及封面顶部“正本（副本）/项目编号/项目名称”等多段前置标注的版式。
+const TITLE_CHECK_UNIT_COUNT = 6;
 const EXCERPT_CHARS = 60;
-const BUSINESS_DEFAULT_CONTENT_MODES = new Set(['template-fill', 'rule-page', 'directory-generate', 'manual-fill']);
+const BUSINESS_DEFAULT_CONTENT_MODES = new Set([
+  'template-fill',
+  'priced-boq',
+  'bid-opening-summary',
+  'itemized-pricing',
+  'energy-eco-list',
+  'rule-page',
+  'directory-generate',
+  'manual-fill',
+]);
+// 已标价工程量清单的判断口径：生成和调整目录提示词共用。
+const PRICED_BOQ_RULE = '“已标价工程量清单”（content_mode=priced-boq）指建设工程响应文件中承载分部分项工程和单价/总价措施项目清单与计价表、其他项目、规费税金及投标报价汇总表的工程造价清单章节（如已标价的工程量清单、已标价工程量清单、工程预算书、工程量清单计价表等，含原文中仅给出《投标总价》扉页或《已标价工程量清单》填表须知而要求投标人附入造价清单表的章节，统一作为一个 priced-boq 叶子节点，不要归为 manual-fill 或 template-fill）。';
+// 开标一览表的判断口径：生成和调整目录提示词共用。
+const BID_OPENING_SUMMARY_RULE = '“开标一览表”（content_mode=bid-opening-summary）指非工程量清单计价模式下的唱标与总价汇总章节（如开标一览表、报价一览表、唱标表、投标报价汇总表等，包括仅汇总填报总价/交货期/质保期的汇总式开标一览表，也包括列出货物名称、品牌型号、数量及分项总价的明细式开标一览表），不要归为 template-fill。独立的投标函/投标书/响应函正文仍归为 template-fill。';
+// 开标分项一览表的判断口径：生成和调整目录提示词共用。
+const ITEMIZED_PRICING_RULE = '“开标分项一览表”（content_mode=itemized-pricing）指货物、信息化集成或服务类响应文件中对投标总价进行逐项单价与合价分解的明细报价章节（如开标分项一览表、分项报价表、分项报价明细表、报价明细表、服务费用测算明细表等，含招标文件提供固定表头或要求格式自拟的分项报价表），不要归为 template-fill 或 manual-fill。不涉及单价合价分解的纯设备技术配置表（如投标产品配置清单）归为 template-fill，政府采购节能环保产品清单归为 energy-eco-list。';
+// 节能环保清单的判断口径：生成和调整目录提示词共用。
+const ENERGY_ECO_LIST_RULE = '“节能环保清单”（content_mode=energy-eco-list）指政府采购响应文件中申报节能产品、环境标志产品（环保产品）认证证书编号、获证产品金额及占投标总价比重的政策优惠明细章节（如节能环保清单、节能环保产品明细表、节能产品及环境标志产品清单、政府采购节能环保产品汇总表等，不论招标文件提供固定样表还是仅列标题要求自拟，均归为 energy-eco-list，不要归为 template-fill 或 itemized-pricing）。中小企业声明函、残疾人福利性单位声明函、监狱企业证明仍归为 template-fill。';
 // 工程附表的判断口径：生成和调整目录提示词共用。
 const ENGINEERING_APPENDIX_RULE = '“工程附表”（content_mode=engineering-appendix）指附属于施工组织设计或技术实施部分的工程施工图表、资源计划表与工程图纸条目（如拟投入本工程的主要施工设备表、拟配备的试验和检测仪器设备表、劳动力计划表、计划开竣工日期和施工进度网络图或横道图/施工总体计划表、工程管理曲线/S曲线图、分项工程进度率计划斜率图、分项工程生产率和施工周期表、施工总平面图/临时设施布置图、临时用地表、主要材料或周转材料进场计划表、外供水电需求计划表等；不论原文有几张表、使用“附表X”还是独立标题，每个独立附表条目拆为单独的 engineering-appendix 叶子节点）。企业过往业绩表、项目管理机构及人员简历表、资格审查表、报价清单表等商务资信与报价表单不属于工程附表。';
 // 投标文件目录的判断口径，生成和调整目录的提示词共用。
 const DIRECTORY_GENERATE_RULE = '“目录生成”（content_mode=directory-generate）只指投标文件自身的目录页：列出本文件各章节标题和页码，导出时按实际页码自动生成，全目录最多一个。标题带“目录”“检索”“页码”“清单”等字样、但行内容由招标文件规定的表格（如评分因素页码检索表、资料清单）不是目录。';
 // 规则和页码的判断口径：按招标文件逐项列出、每行对应一条要求或评分项的表格，并标明应答依据（rule_basis）；生成和调整目录的提示词共用。
-const RULE_PAGE_RULE = '“规则和页码”（content_mode=rule-page）指按招标文件规定逐项列出、每一行对应招标文件一条要求或一个评分项的表格，如评分因素页码检索表、商务或技术要求点对点应答表、偏离表、按招标清单逐项列出分项的报价表，不论是否标注本投标文件页码；只按固定格式填写的文件仍用 template-fill。rule-page 叶子必须填写 rule_basis，表示这张表应答的部分：应答技术要求或技术评分项的填 technical，应答商务要求或商务评分项的填 business，同时涵盖技术和商务的（如列出全部评分项的页码检索表、技术商务合在一起的偏离表）填 both；其他叶子不填写 rule_basis。';
-// 统一 6 项叶子分类规则，生成与调整目录提示词共用。
-const LEAF_CATEGORY_RULE = `每个最终叶子节点必须填写 content_mode（共 6 类），父节点只包含 children，不得包含 content_mode：需要投标人自行编写的技术方案正文、实施方案及无法归入其他特定专项分类的条目统一填 ai-generate（通用AI生成）；按招标文件给定固定格式填写的投标函、身份证明、授权委托书、承诺书、商务/资信/人员简历/企业业绩材料及固定格式报价文件填 template-fill（通用模板填写）；工程施工附表与工程图纸条目填 engineering-appendix（工程附表）；按招标文件条款或清单逐项列出的应答/检索/分项报价表填 rule-page（规则和页码）；投标文件自身的目录页填 directory-generate（目录生成）；没有可填写格式、需投标人另行手工编制的报价等文件填 manual-fill（人工填写）。${ENGINEERING_APPENDIX_RULE}${DIRECTORY_GENERATE_RULE}${RULE_PAGE_RULE}`;
+const RULE_PAGE_RULE = '“规则和页码”（content_mode=rule-page）指每一行对应招标文件一条评审标准或技术/商务条款要求、需逐条应答或标注页码的表格，如评分因素页码检索表、商务或技术要求点对点应答表、偏离表，不论是否标注本投标文件页码；唱标汇总类的开标一览表/报价一览表用 bid-opening-summary，逐项填报产品/服务单价合价的开标分项一览表/分项报价明细表用 itemized-pricing，建设工程类的已标价工程量清单用 priced-boq。rule-page 叶子必须填写 rule_basis，表示这张表应答的部分：应答技术要求或技术评分项的填 technical，应答商务要求或商务评分项的填 business，同时涵盖技术和商务的（如列出全部评分项的页码检索表、技术商务合在一起的偏离表）填 both；其他叶子不填写 rule_basis。';
+// 通用模板填写与人工填写的边界口径：含仅给出章节标题的证照/报告/证明/补充资料章节均归入 template-fill；生成和调整目录提示词共用。
+const TEMPLATE_FILL_RULE = '“通用模板填写”（content_mode=template-fill）涵盖全部商务、资格审查与资信证明条目：既包括有固定表单格式的投标函/投标书/响应函、法定代表人身份证明、授权委托书、承诺书、声明函、人员简历表、业绩表、产品配置表，也包括招标文件仅给出章节标题（无预印表格或填空句）、要求投标人附上证照/财务状况报告/纳税与社保证明/信用记录/资质认证/检测报告等扫描件或自行出具商务声明承诺、补充证明材料的章节（由商务模版流程自动从企业资信库匹配图片或生成正文，缺失时保留标准待填写占位），不得因原文只有标题无预印表单而归为 manual-fill。“人工填写”（content_mode=manual-fill）仅用于既非技术方案正文、也无法通过企业资信库图文或商务表单编制的外部独立非标交付物（如须由外部专业软件导出的独立 CAD 图纸册、实物样品或光盘介质提交确认单等）。';
+// 统一 10 项叶子分类规则，生成与调整目录提示词共用。
+const LEAF_CATEGORY_RULE = `每个最终叶子节点必须填写 content_mode（共 10 类），父节点只包含 children，不得包含 content_mode：需要投标人自行编写的技术方案正文、实施方案及无法归入其他特定专项分类的条目统一填 ai-generate（通用AI生成）；常规商务、资格审查与资信证明材料（含固定表单及原文仅给标题要求附证照/报告/纳税社保证明/业绩人员证明/其他资料的章节）填 template-fill（通用模板填写）；建设工程类的已标价工程量清单、工程预算书、工程量清单计价表章节填 priced-boq（已标价工程量清单）；货物/信息化/服务类的开标一览表、报价一览表、唱标表填 bid-opening-summary（开标一览表）；货物/信息化/服务类的开标分项一览表、分项报价表、分项报价明细表、报价明细表填 itemized-pricing（开标分项一览表）；政府采购节能产品、环境标志产品（节能环保清单/明细表）章节填 energy-eco-list（节能环保清单）；工程施工附表与工程图纸条目填 engineering-appendix（工程附表）；按招标文件评审标准或技术/商务条款逐条列出的页码检索/点对点应答/偏离表填 rule-page（规则和页码）；投标文件自身的目录页填 directory-generate（目录生成）；无法通过资信库图文或商务表单编制的外部独立非标交付物填 manual-fill（人工填写）。${TEMPLATE_FILL_RULE}${PRICED_BOQ_RULE}${BID_OPENING_SUMMARY_RULE}${ITEMIZED_PRICING_RULE}${ENERGY_ECO_LIST_RULE}${ENGINEERING_APPENDIX_RULE}${DIRECTORY_GENERATE_RULE}${RULE_PAGE_RULE}`;
 
 function normalizeSourcePath(value) {
   return String(value || '').trim().replace(/\\/g, '/');
@@ -133,12 +158,14 @@ ${structureDescriptions.map((item) => `- ${item}`).join('\n')}
 第二步（basis=${FORMAT_TEMPLATE_BASIS}）：按格式章节提取目录。
 1. 格式章节自身列出的每一个文件或格式条目对应一个节点，按原文顺序排列。格式章节的顶层条目作为一级目录；只有格式章节本身把若干条目归在某个上级条目之下时，才按原文层级生成子目录，不得自行归类或增加层级。
 2. 不合并、不拆分、不新增、不删除条目。招标文件其他位置对材料的统称不另建节点，它们指的就是格式章节中对应的文件。
-3. title 取原文中该条目的标题，只去掉序号、附件编号、章节编号等前缀和仅表示格式或样式的标注，其余文字原样保留，不改写、不补充、不概括。
+3. title 提取规则：
+   - 原文有正式短标题的条目（如“附件1”下有“投标书”），title 取该正式标题，只去掉序号、附件编号、章节编号等前缀和仅表示格式或样式的标注，其余文字原样保留，不改写、不补充、不概括；
+   - 原文无正式短标题，仅给出独立编号（如“附件2”“附件2-7”“格式三”）且紧跟一整句带句号或超过 25 字的材料要求/填写说明句时，**严禁把整段说明长句直接抄作 title**！应将该完整说明句放入 description，并仅使用该段说明中的原文核心词将 title 提炼为 **20 字以内、不带句号的简明目录标题**（例如将“本项目招标文件第一部分‘供应商实质性资格要求’中要求提供的相应材料和……声明函或证明文件。”提炼为“供应商实质性资格证明材料及声明函”）。
 4. 原文只给出标题、要求投标人自行编写内容的条目，同样作为节点。
 5. 只在中标后、签订合同或履约验收时使用、投标阶段不需要提交的条目也要列出，并设置 post_award=true；其他节点不填写 post_award。
-6. 位置规则：start 为起始位置；end 为结束位置之后的第一个位置，不包含在范围内。format_scope 的各段合起来覆盖整个格式章节。每个节点必须填写 source：start 为该条目标题所在位置；end 为同一段内下一个同级条目的起始位置，最后一个条目取父节点或该段的 end。每个一级目录必须完整位于 format_scope 的某一段内，一级目录按 format_scope 的段落顺序排列；子节点必须与父节点位于同一份文件且范围位于父节点内，同级节点按位置递增且不重叠。${sourceInstruction}
+6. 位置规则：start 为起始位置；end 为结束位置之后的第一个位置，不包含在范围内。format_scope 的各段合起来覆盖整个格式章节。每个节点必须填写 source：若原文中该条目标题前紧邻独立成段的附件号、格式编号、表单编号或封面顶部的正副本/编号标注（如单独一行的“附件1”“格式二”“附件2-5（2）”“正本（副本）”），该前置标注段落属于本条目开头，start 从该段落所在位置起算，否则取该条目标题所在位置；end 为同一段内下一个同级条目的起始位置，最后一个条目取父节点或该段的 end。每个一级目录必须完整位于 format_scope 的某一段内，一级目录按 format_scope 的段落顺序排列；子节点必须与父节点位于同一份文件且范围位于父节点内，同级节点按位置递增且不重叠。${sourceInstruction}
 7. 原文中有投标文件目录或组成清单时，用它核对条目是否齐全、顺序是否一致。
-8. 当某个上级格式条目（如施工组织设计、技术方案等）本身既要求投标人自行编写方案正文，又在其下直接列出了若干工程附表或子格式条目（如附表一、附表二……）时：该上级条目保留为带 children 的父节点，在其 children 的第 1 项生成一个与父节点同标题的 content_mode="ai-generate" 正文挂载子叶子（其 source.start 取父条目标题所在位置，source.end 取其后第 1 个子条目的 source.start，用于承载该章方案正文的后续多级展开），后面再按原文顺序依次排列各子条目（如各 engineering-appendix 叶子）。仅作为纯粹分卷/分组标题、自身不要求编写方案正文的上级条目，不要额外生成同名子叶子。
+8. 当某个上级格式条目（如施工组织设计、技术方案等）本身既要求投标人自行编写方案正文，又在其下直接列出了若干工程附表或子格式条目（如附表一、附表二……）时：该上级条目保留为带 children 的父节点，在其 children 的第 1 项生成一个与父节点同标题的 content_mode="ai-generate" 正文挂载子叶子（其 source.start 取父条目 source.start，source.end 取其后第 1 个子条目的 source.start，用于承载该章方案正文的后续多级展开），后面再按原文顺序依次排列各子条目（如各 engineering-appendix 叶子）。仅作为纯粹分卷/分组标题、自身不要求编写方案正文的上级条目，不要额外生成同名子叶子。
 
 第三步（basis=${RESPONSE_REQUIREMENTS_BASIS}）：${fallbackInstruction}只生成平铺的一级目录，不生成 children，不填写 source 和 post_award。
 
@@ -148,6 +175,40 @@ ${structureDescriptions.map((item) => `- ${item}`).join('\n')}
 3. description 简要说明该文件的用途。
 4. 结构示例（只示意字段，标题、层级和数量以原文为准）：{"basis":"${FORMAT_TEMPLATE_BASIS}","format_scope":[{"start":120,"end":480}],"outline":[{"id":null,"title":"原文条目标题","description":"用途说明","content_mode":"template-fill","source":{"start":121,"end":160}},{"id":null,"title":"施工组织设计","description":"技术方案及工程附表","source":{"start":160,"end":320},"children":[{"id":null,"title":"施工组织设计","description":"施工组织设计正文","content_mode":"ai-generate","source":{"start":160,"end":185}},{"id":null,"title":"拟投入本工程的主要施工设备表","description":"主要施工机械设备配置表","content_mode":"engineering-appendix","source":{"start":185,"end":220}}]}]}
 5. ${outputFile} 必须是纯 JSON，不包含 Markdown 代码块或解释文字。程序已预置 Schema，可用 json-validation 自查，只传 file_path；本阶段结束后程序会校验结构，并逐项核对 source 位置与原文标题，不通过会退回问题清单继续修复。`;
+}
+
+// 核对格式条目 title 与起始范围原文：拦截说明长句直接充当标题，常规短标题逐字匹配，仅含编号+长说明句的条目允许基于原文核心词提炼简明标题。
+function verifyFormatEntryTitle(rawTitle, units, rangeStart, strictMessage = true) {
+  const trimmed = String(rawTitle || '').trim();
+  const charLen = Array.from(trimmed).length;
+  const title = normalizeTitleText(trimmed);
+  const haystack = normalizeTitleText(units.map((entry) => entry.text).join(''));
+  const copiedLongSentence = /[。！？；]$/.test(trimmed)
+    || (charLen > 28 && units.some((u) => /[。；]/.test(u.text) && normalizeTitleText(u.text).includes(title)));
+  if (copiedLongSentence) {
+    return `「${rawTitle}」把原文说明长句直接当作了目录标题；该条目原文仅有编号与说明句、无正式短标题，请将完整说明句放入 description，并用该段原文核心词将 title 提炼为 20 字以内、不带句号的简明目录标题。`;
+  }
+  if (title && haystack.includes(title)) return null;
+
+  const hasLongExplanation = units.some((u) => /[。；]/.test(u.text) || Array.from(normalizeTitleText(u.text)).length > 22);
+  if (hasLongExplanation && title && charLen >= 4 && charLen <= 24) {
+    const titleChars = Array.from(title);
+    const haystackChars = new Set(Array.from(haystack));
+    const charHits = titleChars.filter((ch) => haystackChars.has(ch)).length;
+    const bigrams = titleChars.length > 1
+      ? titleChars.slice(0, -1).map((ch, idx) => ch + titleChars[idx + 1])
+      : titleChars;
+    const bigramHits = bigrams.filter((bg) => haystack.includes(bg)).length;
+    if (charHits / titleChars.length >= 0.8 && bigramHits / bigrams.length >= 0.5) {
+      return null;
+    }
+  }
+
+  const excerpt = units.map((entry) => `${entry.position} ${truncateText(entry.text)}`).join('；') || '（该范围内没有文字）';
+  if (!strictMessage) {
+    return `「${rawTitle}」与位置 ${rangeStart} 起的原文不符，该位置开始的原文为：${excerpt}`;
+  }
+  return `「${rawTitle}」与位置 ${rangeStart} 起的原文不符，该位置开始的原文为：${excerpt}。有正式短标题的条目只能去掉序号、编号前缀和格式标注，其余照抄原文；仅有编号+长说明句、无正式短标题的条目，请仅用该段原文核心词提炼 20 字以内的简明标题（完整说明放入 description）；位置有误时请把 source.start 改为该条目起始位置（标题前紧邻独立成段的附件号、格式编号、表单编号或封面顶部的正副本/编号标注时从该段落起算，否则取标题所在位置）。`;
 }
 
 /** 核对格式章节目录的原文位置与标题；返回统一提交报告的 blocking 问题。 */
@@ -220,11 +281,8 @@ function validateFormatOutline(generated, structure, file) {
     const units = range.unit.entries
       .filter((entry) => entry.position >= range.start && entry.position < range.end)
       .slice(0, TITLE_CHECK_UNIT_COUNT);
-    const title = normalizeTitleText(item.title);
-    const haystack = normalizeTitleText(units.map((entry) => entry.text).join(''));
-    if (title && haystack.includes(title)) return;
-    const excerpt = units.map((entry) => `${entry.position} ${truncateText(entry.text)}`).join('；') || '（该范围内没有文字）';
-    addIssue(`${path}/title`, `「${item.title}」与位置 ${range.start} 起的原文不符，该位置开始的原文为：${excerpt}。title 只能去掉序号、编号前缀和格式标注，其余照抄原文，不得改写、合并或补充；位置有误时请把 source.start 改为该条目标题所在位置。`);
+    const message = verifyFormatEntryTitle(item.title, units, range.start, true);
+    if (message) addIssue(`${path}/title`, message);
   };
 
   // 节点须位于上级范围内：一级目录的上级是 format_scope 的各段，并按段落顺序排列；子目录的上级是父节点。
@@ -298,12 +356,8 @@ function validateAttachedNodeSources(items, structure, file) {
             const units = unit.entries
               .filter((entry) => entry.position >= start && entry.position < end)
               .slice(0, TITLE_CHECK_UNIT_COUNT);
-            const title = normalizeTitleText(item.title);
-            const haystack = normalizeTitleText(units.map((entry) => entry.text).join(''));
-            if (!title || !haystack.includes(title)) {
-              const excerpt = units.map((entry) => `${entry.position} ${truncateText(entry.text)}`).join('；') || '（该范围内没有文字）';
-              addIssue(`${nodePath}/title`, `${label}与位置 ${start} 起的原文不符，该位置开始的原文为：${excerpt}`);
-            }
+            const message = verifyFormatEntryTitle(item.title, units, start, false);
+            if (message) addIssue(`${nodePath}/title`, message);
           }
         }
       }
@@ -317,12 +371,14 @@ function validateAttachedNodeSources(items, structure, file) {
 /**
  * 按成册模式自动裁剪一级目录（剔除 post_award 中标后使用条目，并按叶子分类过滤分册）：
  * - 完整投标文件（response-file）：保留全部非 post_award 叶子；
- * - 技术文件独立成册（standalone-technical）：保留 ai-generate 与 engineering-appendix 叶子；
- * - 商务标独立成册（standalone-business）：保留 template-fill、rule-page、directory-generate、manual-fill 叶子。
+ * - 技术文件独立成册（standalone-technical）：只保留 ai-generate 与 engineering-appendix 叶子；
+ * - 商务标独立成册（standalone-business）：保留 template-fill、priced-boq、rule-page、directory-generate、manual-fill 叶子。
  */
 function filterOutlineByMode(items, outlineMode) {
   const keepLeaf = (item) => {
-    if (outlineMode === 'standalone-technical') return isHtmlBodyMode(item.content_mode);
+    if (outlineMode === 'standalone-technical') {
+      return item.content_mode === 'ai-generate' || item.content_mode === 'engineering-appendix';
+    }
     if (outlineMode === 'standalone-business') return BUSINESS_DEFAULT_CONTENT_MODES.has(item.content_mode);
     return true;
   };
@@ -347,7 +403,7 @@ function collectFormatSources(items, map = {}) {
 }
 
 /**
- * 收集要抽进商务模版的叶子：排除 HTML 正文小节（通用AI生成、工程附表）与目录生成叶子；
+ * 收集要抽进商务模版的叶子：排除 HTML 正文小节（通用AI生成、工程附表、已标价工程量清单）与目录生成叶子；
  * 带 Word 原文位置的其余叶子均抽取，处理方式决定字段是否自动填写（auto_fill）；没有原文位置时只按标题抽取通用模板填写和规则和页码叶子。
  */
 function collectTemplateItems(items) {
@@ -355,12 +411,12 @@ function collectTemplateItems(items) {
     .filter(({ item }) => item.content_mode !== 'directory-generate' && !isHtmlBodyMode(item.content_mode))
     .filter(({ item }) => (item.source
       ? normalizeSourcePath(item.source.source) !== MARKDOWN_STRUCTURE_FILE
-      : ['template-fill', 'rule-page'].includes(item.content_mode)))
+      : isAutoFillTemplateMode(item.content_mode)))
     .map(({ item, path }) => ({
       id: item.id,
       title: item.title,
       path: path.join(' / '),
-      auto_fill: ['template-fill', 'rule-page'].includes(item.content_mode),
+      auto_fill: isAutoFillTemplateMode(item.content_mode),
       ...(item.content_mode === 'rule-page' ? { rule_page: true } : {}),
       ...(item.source ? { source: item.source } : {}),
     }));
@@ -549,13 +605,13 @@ function parseMarkdownAppendixSlice(lines) {
 }
 
 /**
- * 按目录树中保留的 engineering-appendix 叶子的 source 区间提取原附表二维网格与表前/表底原注。
+ * 按目录树中保留的专项 HTML 叶子（engineering-appendix、priced-boq、bid-opening-summary、itemized-pricing）的 source 区间提取原文二维网格与表前/表底原注。
  * Word 原件直接读取 word/document.xml 对应块号区间；非 Word 原件按行号切取 Markdown。
  */
 function extractAppendixSpecs(selectedOutline, tenderStructure, workspaceStore) {
   const appendixLeaves = collectOutlineLeaves(selectedOutline)
     .map(({ item }) => item)
-    .filter((item) => item.content_mode === 'engineering-appendix');
+    .filter((item) => APPENDIX_SPEC_CONTENT_MODES.has(item.content_mode));
   if (!appendixLeaves.length || !tenderStructure?.units?.size) return {};
 
   const docxCache = new Map();
@@ -658,6 +714,10 @@ function extractAppendixSpecs(selectedOutline, tenderStructure, workspaceStore) 
 }
 
 module.exports = {
+  PRICED_BOQ_RULE,
+  BID_OPENING_SUMMARY_RULE,
+  ITEMIZED_PRICING_RULE,
+  ENERGY_ECO_LIST_RULE,
   ENGINEERING_APPENDIX_RULE,
   DIRECTORY_GENERATE_RULE,
   RULE_PAGE_RULE,

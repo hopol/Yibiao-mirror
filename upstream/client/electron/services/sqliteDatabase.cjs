@@ -3,7 +3,7 @@ const path = require('node:path');
 const Database = require('better-sqlite3');
 const { getWorkspaceDatabasePath } = require('../utils/paths.cjs');
 
-const schemaVersion = 48;
+const schemaVersion = 50;
 
 // 保存当前工作区的一份开票信息。
 function createOfficialInvoiceSchema(db) {
@@ -39,6 +39,16 @@ function createInitialSchema(db) {
       original_plan_markdown_chars INTEGER NOT NULL DEFAULT 0,
       original_plan_parser_label TEXT,
       original_plan_imported_at TEXT,
+      priced_boq_file_name TEXT,
+      priced_boq_markdown_path TEXT,
+      priced_boq_markdown_hash TEXT,
+      priced_boq_markdown_chars INTEGER NOT NULL DEFAULT 0,
+      priced_boq_parser_label TEXT,
+      priced_boq_source_path TEXT,
+      priced_boq_source_kind TEXT,
+      priced_boq_imported_at TEXT,
+      dark_bid_mode TEXT,
+      dark_bid_source_hash TEXT,
       pending_tender_markdown_path TEXT,
       pending_tender_file_name TEXT,
       pending_tender_parser_label TEXT,
@@ -1838,6 +1848,28 @@ const schemaHealthColumnGroups = [
       last_year_total_assets: 'TEXT',
     },
   },
+  {
+    version: 49,
+    table: 'technical_plan_meta',
+    columns: {
+      priced_boq_file_name: 'TEXT',
+      priced_boq_markdown_path: 'TEXT',
+      priced_boq_markdown_hash: 'TEXT',
+      priced_boq_markdown_chars: 'INTEGER NOT NULL DEFAULT 0',
+      priced_boq_parser_label: 'TEXT',
+      priced_boq_source_path: 'TEXT',
+      priced_boq_source_kind: 'TEXT',
+      priced_boq_imported_at: 'TEXT',
+    },
+  },
+  {
+    version: 50,
+    table: 'technical_plan_meta',
+    columns: {
+      dark_bid_mode: 'TEXT',
+      dark_bid_source_hash: 'TEXT',
+    },
+  },
 ];
 
 function quoteIdentifier(value) {
@@ -2145,6 +2177,28 @@ const migrations = [
     description: '技术方案新增按模板统一标题序号开关',
     up(db) {
       addColumnIfMissing(db, 'technical_plan_generation_config', 'unify_heading_numbering', 'INTEGER NOT NULL DEFAULT 1');
+    },
+  },
+  {
+    version: 49,
+    description: '技术方案新增已标价工程量清单文件状态',
+    up(db) {
+      addColumnIfMissing(db, 'technical_plan_meta', 'priced_boq_file_name', 'TEXT');
+      addColumnIfMissing(db, 'technical_plan_meta', 'priced_boq_markdown_path', 'TEXT');
+      addColumnIfMissing(db, 'technical_plan_meta', 'priced_boq_markdown_hash', 'TEXT');
+      addColumnIfMissing(db, 'technical_plan_meta', 'priced_boq_markdown_chars', 'INTEGER NOT NULL DEFAULT 0');
+      addColumnIfMissing(db, 'technical_plan_meta', 'priced_boq_parser_label', 'TEXT');
+      addColumnIfMissing(db, 'technical_plan_meta', 'priced_boq_source_path', 'TEXT');
+      addColumnIfMissing(db, 'technical_plan_meta', 'priced_boq_source_kind', 'TEXT');
+      addColumnIfMissing(db, 'technical_plan_meta', 'priced_boq_imported_at', 'TEXT');
+    },
+  },
+  {
+    version: 50,
+    description: '技术方案新增暗标自动识别状态',
+    up(db) {
+      addColumnIfMissing(db, 'technical_plan_meta', 'dark_bid_mode', 'TEXT');
+      addColumnIfMissing(db, 'technical_plan_meta', 'dark_bid_source_hash', 'TEXT');
     },
   },
 ];

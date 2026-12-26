@@ -3,11 +3,307 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const AdmZip = require('adm-zip');
-const orchestrator = require('../electron/services/orchestratorService.cjs');
-const { filterOutlineByMode, extractAppendixSpecs } = require('../electron/services/outlineFormatExtraction.cjs');
-const { buildSubmittedSectionArtifacts } = require('../electron/services/contentGenerationSpecialized.cjs');
+const Ajv = require('ajv');
+const { load: loadCheerio } = require('cheerio');
 
-/** 构造含合并表头与合计行的最小 .docx 测试缓冲区，校验二维原表切片精度。 */
+const orchestrator = require('../electron/services/orchestratorService.cjs');
+const { verifyOrchestratorWasm } = require('./verify-orchestrator.cjs');
+const { filterOutlineByMode, collectTemplateItems, extractAppendixSpecs } = require('../electron/services/outlineFormatExtraction.cjs');
+const { collectActiveBidTemplateChapterIds, isEffectiveHtmlBodyLeaf } = require('../electron/services/technicalPlanOutline.cjs');
+const { validateOutlineOutput } = require('../electron/services/outlineGenerationTaskV2.cjs');
+const {
+  parseSubmittedHtmlTables,
+  inspectSectionArtifact,
+  validateArtifactContract,
+} = require('../electron/services/contentTools/htmlAndImageInspectorTool.cjs');
+const { detectHasOwnCostEngineer } = require('../electron/services/materialCatalog.cjs');
+const { executeBoqPriceCalculation } = require('../electron/services/contentTools/boqPriceCalculatorTool.cjs');
+const { executeRestrictedHtmlBuild } = require('../electron/services/contentTools/restrictedHtmlBuilderTool.cjs');
+const { resubstituteBusinessTemplateFacts } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+
+// 构造与 materialCatalog.buildProjectContext() 及 protocol.rs 完全一致的 ProjectContext。
+function makeProjectContext(overrides = {}) {
+  return {
+    mode: 'normal',
+    bidSectionMode: 'single',
+    isDarkBid: false,
+    globalFactsMode: 'fabricate',
+    useAiImages: true,
+    useHtmlImages: true,
+    imageQuantity: 30,
+    codingImageOptimization: false,
+    tableRequirement: 'moderate',
+    wordCountRepair: false,
+    layoutCheck: false,
+    minimumWords: 50000,
+    maximumWords: 80000,
+    sectionWords: 2000,
+    hasOriginalPlan: false,
+    hasRestoredDrafts: false,
+    hasBidTemplate: true,
+    hasRulePageChapters: true,
+    hasUploadedPricedBoq: false,
+    uploadedPricedBoqKind: null,
+    hasOwnCostEngineer: false,
+    targetNodes: [
+      {
+        id: 'n_target_1',
+        number: '6.2',
+        title: '附表一：拟投入本工程的主要施工设备表',
+        description: '按招标附表格式编制',
+        chapterPath: '施工组织设计 > 附表一：拟投入本工程的主要施工设备表',
+        file: '正文/n_target_1.html',
+        hasRestoredDraft: false,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+// 使用 Ajv 严格模式编译返回的所有硬校验 JSON Schema。
+function assertValidJsonSchemas(valRules, label, { allowEmpty = false } = {}) {
+  const ajv = new Ajv({ allErrors: true, strict: true });
+  const schemas = valRules?.hardRules?.jsonSchemas || {};
+  const entries = Object.entries(schemas);
+  if (!allowEmpty) {
+    assert.ok(entries.length > 0, `${label} 必须返回至少 1 项 hardRules.jsonSchemas`);
+  }
+  for (const [key, entry] of entries) {
+    assert.ok(entry.targetFile, `${label} Schema ${key} 缺少 targetFile`);
+    assert.doesNotThrow(() => ajv.compile(entry.schema), `${label} Schema ${key} 无法通过 Ajv strict 编译`);
+  }
+}
+
+// 1. 验证缺失或损坏 orchestrator.wasm 时直接报错不兜底。
+function testMissingAndCorruptedWasmThrows() {
+  const previousEnv = process.env.YIBIAO_ORCHESTRATOR_WASM_PATH;
+  const corruptedFile = path.join(os.tmpdir(), `corrupted-orchestrator-${Date.now()}.wasm`);
+  try {
+    process.env.YIBIAO_ORCHESTRATOR_WASM_PATH = path.join(os.tmpdir(), `non-existent-${Date.now()}.wasm`);
+    orchestrator.resetOrchestratorCache();
+    assert.throws(
+      () => orchestrator.verifyOrchestratorReady(),
+      /缺少专项指南模块 orchestrator\.wasm/,
+      '缺失 orchestrator.wasm 时必须直接抛出明确错误',
+    );
+
+    fs.writeFileSync(corruptedFile, Buffer.from('not-a-valid-wasm-binary', 'utf8'));
+    process.env.YIBIAO_ORCHESTRATOR_WASM_PATH = corruptedFile;
+    orchestrator.resetOrchestratorCache();
+    assert.throws(
+      () => orchestrator.verifyOrchestratorReady(),
+      /专项指南模块不是有效的 WebAssembly 文件|加载或初始化失败/,
+      '损坏的 orchestrator.wasm 必须直接抛出初始化错误',
+    );
+  } finally {
+    fs.rmSync(corruptedFile, { force: true });
+    if (previousEnv === undefined) delete process.env.YIBIAO_ORCHESTRATOR_WASM_PATH;
+    else process.env.YIBIAO_ORCHESTRATOR_WASM_PATH = previousEnv;
+    orchestrator.resetOrchestratorCache();
+  }
+}
+
+// 2. 验证 getGuideDeclarations 返回纯规则依赖声明与后置流程参与开关，且发版校验脚本核对全部必需分类。
+function testGuideDeclarations() {
+  const verifiedInfo = verifyOrchestratorWasm();
+  assert.ok(verifiedInfo.guideModes.includes('energy-eco-list'), 'verify-orchestrator 发版校验必须核验 energy-eco-list 已注册');
+  orchestrator.verifyOrchestratorReady();
+  const decls = orchestrator.getGuideDeclarations();
+  const byMode = new Map(decls.map(item => [item.contentMode, item]));
+  assert.equal(
+    byMode.size,
+    5,
+    '当前专项指南应注册 engineering-appendix、priced-boq、itemized-pricing、bid-opening-summary、energy-eco-list 五类声明',
+  );
+
+  const appendix = byMode.get('engineering-appendix');
+  assert.ok(appendix);
+  assert.equal(appendix.executorType, 'agent');
+  assert.equal(appendix.outputKind, 'section-html');
+  assert.deepEqual(appendix.afterModes, ['ai-generate']);
+  assert.equal(appendix.flowFlags.needsRestoredDraft, true);
+  assert.equal(appendix.flowFlags.joinAudit, true);
+  assert.equal(appendix.flowFlags.joinTableCleanup, false);
+  assert.equal(appendix.flowFlags.joinLayoutCheck, false);
+
+  const boq = byMode.get('priced-boq');
+  assert.ok(boq);
+  assert.equal(boq.executorType, 'agent');
+  assert.equal(boq.outputKind, 'section-html');
+  assert.deepEqual(boq.beforeModes, ['template-fill', 'rule-page']);
+  assert.deepEqual(boq.producedFacts, ['bid_total_amount']);
+  assert.equal(boq.flowFlags.joinAudit, true);
+  assert.equal(boq.flowFlags.joinTableCleanup, false);
+  assert.equal(boq.flowFlags.joinLayoutCheck, false);
+
+  const itemized = byMode.get('itemized-pricing');
+  assert.ok(itemized);
+  assert.equal(itemized.label, '开标分项一览表');
+  assert.equal(itemized.outputKind, 'section-html');
+  assert.deepEqual(itemized.beforeModes, ['bid-opening-summary', 'template-fill', 'rule-page']);
+  assert.deepEqual(itemized.producedFacts, ['bid_total_amount']);
+  assert.equal(itemized.flowFlags.joinAudit, true);
+  assert.equal(itemized.flowFlags.joinTableCleanup, false);
+
+  const summary = byMode.get('bid-opening-summary');
+  assert.ok(summary);
+  assert.equal(summary.label, '开标一览表');
+  assert.equal(summary.outputKind, 'section-html');
+  assert.deepEqual(summary.afterModes, ['itemized-pricing']);
+  assert.deepEqual(summary.beforeModes, ['template-fill', 'rule-page']);
+  assert.deepEqual(summary.producedFacts, ['bid_total_amount']);
+  assert.equal(summary.flowFlags.joinAudit, true);
+  assert.equal(summary.flowFlags.joinTableCleanup, false);
+
+  const eco = byMode.get('energy-eco-list');
+  assert.ok(eco);
+  assert.equal(eco.label, '节能环保清单');
+  assert.equal(eco.outputKind, 'adaptive-business');
+  assert.deepEqual(eco.afterModes, ['priced-boq', 'itemized-pricing', 'bid-opening-summary']);
+  assert.deepEqual(eco.requiredFacts, ['bid_total_amount']);
+  assert.equal(eco.flowFlags.needsRestoredDraft, true);
+  assert.equal(eco.flowFlags.joinAudit, true);
+  assert.equal(eco.flowFlags.joinTableCleanup, false);
+  assert.equal(eco.flowFlags.joinLayoutCheck, false);
+}
+
+// 3. 验证 engineering-appendix 明标/暗标与正常/单节模式下的执行规则与分段验收规则。
+function testEngineeringAppendixRules() {
+  for (const isDarkBid of [false, true]) {
+    for (const mode of ['normal', 'single-section']) {
+      const ctx = makeProjectContext({
+        isDarkBid,
+        mode,
+        ...(mode === 'single-section' ? { userRequirement: '将挖掘机台数增加到 4 台' } : {}),
+      });
+      const execRules = orchestrator.getGuideExecutionRules({
+        ruleId: 'engineering-appendix',
+        projectContext: ctx,
+      });
+      assert.equal(execRules.ruleId, 'engineering-appendix');
+      assert.equal(execRules.executorType, 'agent');
+      assert.ok(execRules.requiredMaterials.includes('tender.originals'));
+      assert.ok(execRules.requiredMaterials.includes('runtime.section_artifacts'));
+      assert.ok(execRules.requiredTools.includes('appendix-table-calculator'));
+      assert.ok(execRules.requiredTools.includes('restricted-html-builder'));
+      assert.ok(execRules.stages.length >= 1);
+
+      const stage = execRules.stages[0];
+      assert.equal(stage.validationConfig.enabled, true);
+      if (isDarkBid) {
+        assert.ok(stage.prompt.includes('暗标') && (stage.prompt.includes('黑白') || stage.prompt.includes('灰阶')));
+      }
+      if (mode === 'single-section') {
+        assert.ok(stage.prompt.includes('将挖掘机台数增加到 4 台'));
+      }
+
+      const valRules = orchestrator.getGuideValidationRules({
+        ruleId: 'engineering-appendix',
+        stage: stage.stage,
+        hardRuleKeys: stage.validationConfig.hardRuleKeys,
+        agentReviewKeys: stage.validationConfig.agentReviewKeys,
+        projectContext: ctx,
+      });
+      assertValidJsonSchemas(valRules, `engineering-appendix(dark=${isDarkBid},mode=${mode})`);
+      assert.ok(valRules.hardRules.artifactContract.mustInvokeTools.includes('appendix-table-calculator'));
+      assert.ok(valRules.hardRules.artifactContract.mustInvokeTools.includes('restricted-html-builder'));
+      assert.equal(Boolean(valRules.hardRules.artifactContract.darkBidMonochromeCheck), isDarkBid);
+      assert.ok(valRules.agentReviews.length >= 1);
+    }
+  }
+}
+
+// 4. 验证 priced-boq 三分支（上传 PDF/Word、未上传占位、未上传国标拟价）× 有无自有造价师 × 明/暗标的执行与验收规则。
+function testPricedBoqRules() {
+  const boqTarget = [{
+    id: 'n_boq',
+    number: '4',
+    title: '已标价的工程量清单',
+    description: '工程量清单报价',
+    chapterPath: '商务部分 > 已标价的工程量清单',
+    file: '正文/n_boq.html',
+    hasRestoredDraft: false,
+  }];
+
+  // 分支 A：已上传 PDF 与已上传 Word 原件
+  for (const sourceKind of ['pdf', 'docx']) {
+    const ctx = makeProjectContext({
+      targetNodes: boqTarget,
+      hasUploadedPricedBoq: true,
+      uploadedPricedBoqKind: sourceKind,
+    });
+    const execRules = orchestrator.getGuideExecutionRules({ ruleId: 'priced-boq', projectContext: ctx });
+    assert.ok(execRules.requiredMaterials.includes('uploads.priced_boq'));
+    assert.ok(execRules.requiredTools.includes('boq-price-calculator'));
+    if (sourceKind === 'pdf') {
+      assert.ok(execRules.requiredTools.includes('pdf-mutool-renderer'));
+    }
+    const stage = execRules.stages[0];
+    const valRules = orchestrator.getGuideValidationRules({
+      ruleId: 'priced-boq',
+      stage: stage.stage,
+      hardRuleKeys: stage.validationConfig.hardRuleKeys,
+      agentReviewKeys: stage.validationConfig.agentReviewKeys,
+      projectContext: ctx,
+    });
+    assertValidJsonSchemas(valRules, `priced-boq(uploaded-${sourceKind})`, { allowEmpty: true });
+    assert.deepEqual(valRules.hardRules.artifactContract.requiredProducedFacts, ['bid_total_amount']);
+  }
+
+  // 分支 B：未上传且 globalFactsMode 为 placeholder / omit
+  for (const globalFactsMode of ['placeholder', 'omit']) {
+    const ctx = makeProjectContext({
+      targetNodes: boqTarget,
+      globalFactsMode,
+      hasUploadedPricedBoq: false,
+      uploadedPricedBoqKind: null,
+    });
+    const execRules = orchestrator.getGuideExecutionRules({ ruleId: 'priced-boq', projectContext: ctx });
+    const stage = execRules.stages[0];
+    const valRules = orchestrator.getGuideValidationRules({
+      ruleId: 'priced-boq',
+      stage: stage.stage,
+      hardRuleKeys: stage.validationConfig.hardRuleKeys,
+      agentReviewKeys: stage.validationConfig.agentReviewKeys,
+      projectContext: ctx,
+    });
+    assertValidJsonSchemas(valRules, `priced-boq(${globalFactsMode})`, { allowEmpty: true });
+    assert.ok(valRules.hardRules.artifactContract.mustInvokeTools.includes('boq-price-calculator'));
+    assert.ok(valRules.hardRules.artifactContract.mustInvokeTools.includes('restricted-html-builder'));
+    assert.deepEqual(valRules.hardRules.artifactContract.requiredProducedFacts, ['bid_total_amount']);
+  }
+
+  // 分支 C：未上传且 fabricate 拟价（核验有无自有造价师对扉页附件一/附件二的精确指定）
+  for (const hasOwnCostEngineer of [true, false]) {
+    const ctx = makeProjectContext({
+      targetNodes: boqTarget,
+      globalFactsMode: 'fabricate',
+      hasOwnCostEngineer,
+      isDarkBid: true,
+    });
+    const execRules = orchestrator.getGuideExecutionRules({ ruleId: 'priced-boq', projectContext: ctx });
+    const stage = execRules.stages[0];
+    if (hasOwnCostEngineer) {
+      assert.ok(stage.prompt.includes('附件一'), '有自有注册造价工程师时必须明确指定选用扉页附件一');
+    } else {
+      assert.ok(stage.prompt.includes('附件二'), '无自有注册造价工程师时必须明确指定选用扉页附件二');
+    }
+    const valRules = orchestrator.getGuideValidationRules({
+      ruleId: 'priced-boq',
+      stage: stage.stage,
+      hardRuleKeys: stage.validationConfig.hardRuleKeys,
+      agentReviewKeys: stage.validationConfig.agentReviewKeys,
+      projectContext: ctx,
+    });
+    assertValidJsonSchemas(valRules, `priced-boq(fabricate,ownCostEngineer=${hasOwnCostEngineer})`);
+    assert.ok(valRules.hardRules.artifactContract.mustInvokeTools.includes('boq-price-calculator'));
+    assert.ok(valRules.hardRules.artifactContract.mustInvokeTools.includes('restricted-html-builder'));
+    assert.deepEqual(valRules.hardRules.artifactContract.requiredProducedFacts, ['bid_total_amount']);
+    assert.ok(valRules.agentReviews.length >= 1);
+  }
+}
+
+// 构造含合并表头与合计行的最小 .docx 测试缓冲区，校验二维原表切片精度。
 function createSampleAppendixDocxBuffer() {
   const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -46,310 +342,21 @@ function createSampleAppendixDocxBuffer() {
   return zip.toBuffer();
 }
 
-/** 验证 start_schedule 对 6 类目录 + 未知未来分类的批次编排与单节重跑直出。 */
-function testStartSchedule() {
-  const outline = [
-    { id: 'n_toc', number: '1', title: '目录', content_mode: 'directory-generate' },
-    { id: 'n_tpl', number: '2', title: '投标函', content_mode: 'template-fill' },
-    { id: 'n_rule', number: '3', title: '资格审查资料检索表', content_mode: 'rule-page' },
-    { id: 'n_manual', number: '4', title: '已标价工程量清单', content_mode: 'manual-fill' },
-    { id: 'n_future', number: '5', title: '未来新扩展专项条目', content_mode: 'future-custom-category' },
-    {
-      id: 'n_tech_root',
-      number: '6',
-      title: '施工组织设计',
-      children: [
-        { id: 'n_ai_1', number: '6.1', title: '施工方案与技术措施', content_mode: 'ai-generate' },
-        { id: 'n_app_1', number: '6.2', title: '拟投入本工程的主要施工设备表', content_mode: 'engineering-appendix' },
-        { id: 'n_app_2', number: '6.3', title: '施工总平面图', content_mode: 'engineering-appendix' },
-      ],
-    },
-  ];
-
-  const initial = orchestrator.startSchedule({ outline });
-  assert.ok(initial.batch, '首次调度应返回第 0 批任务');
-  assert.equal(initial.batch.batch_index, 0);
-  const firstModes = new Map(initial.batch.tasks.map(task => [task.content_mode, task]));
-  assert.equal(firstModes.has('directory-generate'), false, 'directory-generate 不应在生成阶段派发');
-  assert.equal(firstModes.has('manual-fill'), false, 'manual-fill 不应在生成阶段派发');
-  assert.equal(firstModes.get('template-fill')?.handled_by, 'open-source');
-  assert.equal(firstModes.get('rule-page')?.handled_by, 'open-source');
-  assert.equal(firstModes.get('future-custom-category')?.handled_by, 'open-source', '未收录的新分类必须走开源通用方案，不报错不丢项');
-  assert.equal(firstModes.get('ai-generate')?.handled_by, 'open-source');
-  assert.equal(firstModes.has('engineering-appendix'), false, 'engineering-appendix 应等待 ai-generate 完成后再解锁');
-
-  // 单节重跑 engineering-appendix 且前置已就绪时直接作为第一批返回
-  const singleRerun = orchestrator.startSchedule({
-    outline,
-    target_node_ids: ['n_app_1'],
-    completed_node_ids: ['n_ai_1'],
-  });
-  assert.ok(singleRerun.batch);
-  assert.equal(singleRerun.batch.tasks.length, 1);
-  assert.equal(singleRerun.batch.tasks[0].content_mode, 'engineering-appendix');
-  assert.equal(singleRerun.batch.tasks[0].handled_by, 'closed-guide');
-
-  return initial;
-}
-
-/** 验证 get_execution_plan 对明标/暗标、裁剪表与公路 S 曲线/斜率图的识别与指令生成。 */
-function testGetExecutionPlan() {
-  const nodes = [
-    { id: 'a1', number: '6.2', title: '附表一：拟投入本工程的主要施工设备表', file: '正文/a1.html', description: '施工设备配置' },
-    { id: 'a2', number: '6.3', title: '附表四：计划开、竣工日期和施工进度网络图或横道图', file: '正文/a2.html', description: '施工进度计划图' },
-    { id: 'a3', number: '6.4', title: '附表五：施工总平面图', file: '正文/a3.html', description: '现场平面布置' },
-    { id: 'a4', number: '6.5', title: '附表七：工程管理曲线', file: '正文/a4.html', description: '公路工程 S 曲线' },
-    { id: 'a5', number: '6.6', title: '附表八：分项工程进度率计划（斜率图）', file: '正文/a5.html', description: '公路斜率图' },
-  ];
-  const credentials = [{ name: '履带式液压挖掘机 CAT320D', note: '自有 3 台，110kW' }];
-  const forbidden = ['宏远建设集团有限公司'];
-
-  // 1. 明标请求
-  const brightRes = orchestrator.getExecutionPlan({
-    requests: [{
-      content_mode: 'engineering-appendix',
-      nodes,
-      appendix_specs: {},
-      completed_body_digest: [{ id: 'n_ai_1', number: '6.1', title: '施工方案', file: '正文/n_ai_1.html', summary: '采用分段流水施工，总工期120日历天' }],
-    }],
-    project_overview: '某公路改扩建工程，预算 1800 万元',
-    bid_requirements_text: '技术标采用明标评审，允许采用横道图或网络图表示进度计划。',
-    global_facts_markdown: '## 工期及计划开竣工日期\n- 总工期：120 日历天\n- 计划开工日期：2026-05-01\n- 计划竣工日期：2026-08-28',
-    credential_equipment_items: credentials,
-    forbidden_identity_terms: forbidden,
-    current_year: 2026,
-  });
-  const brightPlan = brightRes.plans['engineering-appendix'];
-  assert.ok(brightPlan);
-  assert.equal(brightPlan.dark_bid_monochrome, false, '明标不应开启暗标黑白限制');
-  assert.deepEqual(brightPlan.allowed_image_kinds, ['html', 'svg']);
-  const brightFilesText = brightPlan.workspace_files.map(file => file.content).join('\n');
-  assert.ok(brightFilesText.includes('CAT320D') || brightPlan.agent_prompt.includes('CAT320D'), '明标应注入资信库自有设备');
-  assert.ok(brightPlan.agent_prompt.includes('横道图'), '允许横道图或网络图时应优先推荐横道图');
-  assert.ok(brightFilesText.includes('curve') || brightFilesText.includes('曲线') || brightPlan.agent_prompt.includes('曲线'), '应识别公路 S 曲线与斜率图子域');
-
-  // 2. 暗标请求 + 仅 2 张裁剪版附表
-  const darkRes = orchestrator.getExecutionPlan({
-    requests: [{
-      content_mode: 'engineering-appendix',
-      nodes: [nodes[0], nodes[2]],
-      appendix_specs: {},
-      completed_body_digest: [],
-    }],
-    project_overview: '某市政管网改造项目',
-    bid_requirements_text: '技术标（施工组织设计）采用暗标评审，全文及图表严禁出现投标人名称、彩色线条或彩色底纹。',
-    global_facts_markdown: '## 工期要求\n总工期 60 日历天',
-    credential_equipment_items: credentials,
-    forbidden_identity_terms: forbidden,
-    current_year: 2026,
-  });
-  const darkPlan = darkRes.plans['engineering-appendix'];
-  assert.ok(darkPlan);
-  assert.equal(darkPlan.dark_bid_monochrome, true, '暗标必须自动开启黑白灰阶脱敏模式');
-  const darkCombined = `${darkPlan.agent_prompt}\n${darkPlan.workspace_files.map(file => file.content).join('\n')}`;
-  assert.equal(darkCombined.includes('CAT320D'), false, '暗标必须严格隔离资信库设备台账防泄密');
-  assert.ok(darkPlan.image_prompt_appendix.includes('黑白') || darkPlan.image_prompt_appendix.includes('灰阶'), '暗标必须向绘图源码模型下发黑白灰阶附录约束');
-}
-
-/** 验证 submit_execution_result 的 blocking 拦截、quality 条件放行与 passed 推进。 */
-function testSubmitExecutionResult(initialSchedule) {
-  // 先上报开源 ai-generate 完成，解锁后置的闭源 engineering-appendix 批次
-  const afterAi = orchestrator.submitExecutionResult({
-    schedule_state: initialSchedule.schedule_state,
-    content_mode: 'ai-generate',
-  });
-  assert.equal(afterAi.status, 'passed');
-  assert.ok(afterAi.next_batch, 'ai-generate 完成后必须解锁 engineering-appendix 批次');
-  assert.equal(afterAi.next_batch.tasks[0].content_mode, 'engineering-appendix');
-  const appendixScheduleState = afterAi.schedule_state;
-
-  const laborSpec = {
-    node_id: 'n_app_labor',
-    original_title: '附表三：劳动力计划表',
-    raw_text: '单位：人',
-    tables_2d: [{
-      rows: [
-        [{ text: '工种', rowspan: 2, colspan: 1 }, { text: '按工程施工阶段投入劳动力情况', rowspan: 1, colspan: 4 }],
-        [{ text: '', rowspan: 1, colspan: 1 }, { text: '', rowspan: 1, colspan: 1 }, { text: '', rowspan: 1, colspan: 1 }, { text: '', rowspan: 1, colspan: 1 }],
-      ],
-      logical_col_count: 5,
-      header_row_count: 2,
-      has_total_row: true,
-    }],
-  };
-
-  // 1. blocking 级校验：空子表头 + 合计行算术求和错误 + 图纸缺图 + 暗标彩色源码 + 企业真名泄露
-  const blockedRes = orchestrator.submitExecutionResult({
-    schedule_state: appendixScheduleState,
-    content_mode: 'engineering-appendix',
-    dark_bid_monochrome: true,
-    bid_requirements_text: '技术标采用暗标评审',
-    forbidden_identity_terms: ['宏远建设集团有限公司'],
-    current_year: 2026,
-    sections: [
-      {
-        id: 'n_app_labor',
-        number: '6.2',
-        title: '劳动力计划表',
-        file: '正文/n_app_labor.html',
-        exists: true,
-        html: '<!-- yibiao:block -->\n<p style="color: #ff0000">投标单位：宏远建设集团有限公司</p><table><thead><tr><th>工种</th><th>准备</th><th></th><th>收尾</th><th>竣工</th></tr></thead><tbody><tr><td>普工</td><td>10</td><td>20</td><td>10</td><td>5</td></tr><tr><td>泥工</td><td>5</td><td>15</td><td>8</td><td>2</td></tr><tr><td>合计</td><td>15</td><td>99</td><td>18</td><td>7</td></tr></tbody></table>',
-        structure_errors: [],
-        appendix_spec: laborSpec,
-        has_restored_content: false,
-        tables: [{
-          logical_col_count: 5,
-          header_rows: [['工种', '准备', '', '收尾', '竣工']],
-          body_rows: [
-            ['普工', '10', '20', '10', '5'],
-            ['泥工', '5', '15', '8', '2'],
-            ['合计', '15', '99', '18', '7'],
-          ],
-          empty_header_cell_count: 1,
-        }],
-        figures: [],
-        image_sources: [],
-      },
-      {
-        id: 'n_app_plan',
-        number: '6.3',
-        title: '施工总平面图',
-        file: '正文/n_app_plan.html',
-        exists: true,
-        html: '<!-- yibiao:block -->\n<p>平面布置说明</p>',
-        structure_errors: [],
-        appendix_spec: null,
-        has_restored_content: false,
-        tables: [],
-        figures: [],
-        image_sources: [{ path: '图片/plan.svg', content: '<svg><rect fill="white" stroke="red"/></svg>' }],
-      },
+// 5. 验证客户端材料供给层、目录校验与 HTML/暗标检查器配套能力。
+function testClientCatalogAndInspectorHelpers() {
+  const duplicateBoqReport = validateOutlineOutput(JSON.stringify({
+    outline: [
+      { id: null, title: '投标总价', description: '报价扉页', content_mode: 'priced-boq' },
+      { id: null, title: '工程量清单计价表', description: '计价表', content_mode: 'priced-boq' },
     ],
-  });
-  assert.equal(blockedRes.status, 'blocked');
-  assert.equal(blockedRes.next_batch, null, '存在 blocking 问题时严禁返回 next_batch');
-  assert.equal(blockedRes.schedule_state, null, '存在 blocking 问题时严禁推进 schedule_state');
-  const blockedMessages = blockedRes.issues.map(item => `${item.code}:${item.message}`).join('\n');
-  assert.ok(blockedRes.issues.some(item => item.severity === 'blocking'));
-  assert.ok(blockedMessages.includes('表头') || blockedMessages.includes('EMPTY'), '应拦截空白子表头');
-  assert.ok(blockedMessages.includes('35') || blockedMessages.includes('合计'), '应拦截合计行算术误差并提示正确值');
-  assert.ok(blockedMessages.includes('图') || blockedMessages.includes('figure') || blockedMessages.includes('MISSING'), '应拦截图纸小节缺失有效 figure');
-  assert.ok(blockedRes.issues.some(item => item.code === 'DARK_BID_HTML_CHROMATIC_COLOR'), '应拦截正文 HTML 中的内联彩色样式');
-  assert.ok(blockedRes.issues.some(item => item.code === 'DARK_BID_CHROMATIC_COLOR' && item.message.includes('red')), '应拦截绘图源码中的 CSS 英文命名彩色（如 stroke="red"）');
-  assert.ok(blockedMessages.includes('宏远建设集团有限公司'), '应拦截暗标企业名称泄露');
+  }));
+  assert.ok(duplicateBoqReport.issues.some(issue => issue.severity === 'blocking' && /最多只能有 1 个/.test(issue.message)));
 
-  // 2. quality 级校验：无 blocking，但阶段分布表连续 4 阶段填同一非零死常数；裁剪掉临时用地表时跨节临建核查不误报
-  const qualityRes = orchestrator.submitExecutionResult({
-    schedule_state: appendixScheduleState,
-    content_mode: 'engineering-appendix',
-    dark_bid_monochrome: false,
-    current_year: 2026,
-    sections: [
-      {
-        id: 'n_app_labor',
-        number: '6.2',
-        title: '劳动力计划表',
-        file: '正文/n_app_labor.html',
-        exists: true,
-        html: '<!-- yibiao:block -->\n<p>单位：人</p><table><thead><tr><th>工种</th><th>阶段1</th><th>阶段2</th><th>阶段3</th><th>阶段4</th></tr></thead><tbody><tr><td>木工</td><td>12</td><td>12</td><td>12</td><td>12</td></tr><tr><td>合计</td><td>12</td><td>12</td><td>12</td><td>12</td></tr></tbody></table>',
-        structure_errors: [],
-        appendix_spec: laborSpec,
-        has_restored_content: false,
-        tables: [{
-          logical_col_count: 5,
-          header_rows: [['工种', '阶段1', '阶段2', '阶段3', '阶段4']],
-          body_rows: [
-            ['木工', '12', '12', '12', '12'],
-            ['合计', '12', '12', '12', '12'],
-          ],
-          empty_header_cell_count: 0,
-        }],
-        figures: [],
-        image_sources: [],
-      },
-      {
-        id: 'n_app_plan',
-        number: '6.3',
-        title: '施工总平面图',
-        file: '正文/n_app_plan.html',
-        exists: true,
-        html: '<!-- yibiao:block -->\n<figure id="f1" data-yb-generation="svgImage" data-yb-size="wide" data-yb-fit="contain"><img alt="总平面图" data-yb-asset-ref="图片/f1.png"><figcaption>施工总平面布置图</figcaption><template data-yb-role="prompt">平面图</template></figure>',
-        structure_errors: [],
-        appendix_spec: null,
-        has_restored_content: false,
-        tables: [],
-        figures: [{ figure_id: 'f1', generation: 'svgImage', asset_ref: '图片/f1.png', asset_exists: true, caption: '施工总平面布置图' }],
-        image_sources: [{ path: '图片/f1.svg', content: '<svg><text>施工围挡 出入口 指北针 图例</text></svg>' }],
-      },
-    ],
-  });
-  assert.equal(qualityRes.status, 'needs_quality_repair');
-  assert.ok(qualityRes.issues.every(item => item.severity === 'quality'));
-  assert.ok(qualityRes.schedule_state, '仅剩 quality 问题时应携带 schedule_state 供 piSubmissionPolicy 无进展放行');
-  assert.equal(
-    qualityRes.issues.some(item => item.message.includes('临时用地')),
-    false,
-    '未包含临时用地表时严禁误报平面图与临时用地表跨节核查',
-  );
-
-  // 3. 全部合规返回 passed
-  const passedRes = orchestrator.submitExecutionResult({
-    schedule_state: appendixScheduleState,
-    content_mode: 'engineering-appendix',
-    dark_bid_monochrome: true,
-    bid_requirements_text: '暗标评审',
-    forbidden_identity_terms: ['宏远建设集团有限公司'],
-    current_year: 2026,
-    sections: [
-      {
-        id: 'n_app_labor',
-        number: '6.2',
-        title: '劳动力计划表',
-        file: '正文/n_app_labor.html',
-        exists: true,
-        html: '<!-- yibiao:block -->\n<p>单位：人</p><table><thead><tr><th>工种</th><th>施工准备</th><th>主体施工</th><th>装饰安装</th><th>竣工收尾</th></tr></thead><tbody><tr><td>木工</td><td>4</td><td>18</td><td>10</td><td>2</td></tr><tr><td>钢筋工</td><td>2</td><td>16</td><td>6</td><td>0</td></tr><tr><td>合计</td><td>6</td><td>34</td><td>16</td><td>2</td></tr></tbody></table>',
-        structure_errors: [],
-        appendix_spec: laborSpec,
-        has_restored_content: false,
-        tables: [{
-          logical_col_count: 5,
-          header_rows: [['工种', '施工准备', '主体施工', '装饰安装', '竣工收尾']],
-          body_rows: [
-            ['木工', '4', '18', '10', '2'],
-            ['钢筋工', '2', '16', '6', '0'],
-            ['合计', '6', '34', '16', '2'],
-          ],
-          empty_header_cell_count: 0,
-        }],
-        figures: [],
-        image_sources: [],
-      },
-      {
-        id: 'n_app_plan',
-        number: '6.3',
-        title: '施工总平面图',
-        file: '正文/n_app_plan.html',
-        exists: true,
-        html: '<!-- yibiao:block -->\n<p id="prepared-item">Required items centered</p><figure id="f1" data-yb-generation="svgImage" data-yb-size="wide" data-yb-fit="contain"><img alt="总平面图" data-yb-asset-ref="图片/f1.png"><figcaption>施工总平面布置图</figcaption><template data-yb-role="prompt">平面图（禁止 red 和 #1d4ed8）</template></figure>',
-        structure_errors: [],
-        appendix_spec: null,
-        has_restored_content: false,
-        tables: [],
-        figures: [{ figure_id: 'f1', generation: 'svgImage', asset_ref: '图片/f1.png', asset_exists: true, caption: '施工总平面布置图' }],
-        image_sources: [{ path: '图片/f1.svg', content: '<svg><style>.box { fill: white; stroke: black; }</style><rect fill="lightgray" stroke="dimgray"/><text fill="#000000">围挡 出入口 临建 图例 指北针</text></svg>' }],
-      },
-    ],
-  });
-  assert.equal(passedRes.status, 'passed');
-  assert.equal(passedRes.issues.length, 0);
-  assert.equal(passedRes.next_batch, null);
-}
-
-/** 验证开源侧目录自动裁剪、.docx 二维原表切片及 HTML 提交产物解析。 */
-function testOpenSourceHelpers() {
   const rawOutline = [
-    { id: '1', title: '投标函', content_mode: 'template-fill' },
+    { id: '1', title: '投标函', content_mode: 'template-fill', source: { start: 0, end: 1 } },
     { id: '2', title: '履约担保', content_mode: 'template-fill', post_award: true },
+    { id: '4', title: '已标价的工程量清单', content_mode: 'priced-boq', source: { start: 0, end: 4 } },
+    { id: '5', title: '节能环保清单', content_mode: 'energy-eco-list', source: { start: 0, end: 2 } },
     {
       id: '3',
       title: '施工组织设计',
@@ -359,79 +366,463 @@ function testOpenSourceHelpers() {
       ],
     },
   ];
-  const filteredTech = filterOutlineByMode(rawOutline, 'standalone-technical');
-  assert.equal(filteredTech.length, 1);
-  assert.equal(filteredTech[0].children.length, 2, '独立技术标应同时保留 ai-generate 与 engineering-appendix');
+  assert.equal(filterOutlineByMode(rawOutline, 'standalone-technical').length, 1);
+  assert.deepEqual(filterOutlineByMode(rawOutline, 'standalone-business').map(item => item.id), ['1', '4', '5']);
+  assert.deepEqual(collectTemplateItems(rawOutline.filter(item => !item.post_award)).map(item => item.id), ['1', '5']);
 
-  const filteredBiz = filterOutlineByMode(rawOutline, 'standalone-business');
-  assert.equal(filteredBiz.length, 1);
-  assert.equal(filteredBiz[0].id, '1', '独立商务标应自动剔除 post_award 条目及技术/工程附表');
+  // 验证双模态商务章节有效模板表单判定：有字段走模板管线（非 HTML 叶子），仅空标题壳降级走受限 HTML 管线
+  const activeWithForm = new Set(collectActiveBidTemplateChapterIds({
+    chapters: [{ id: '1', title: '投标函' }, { id: '5', title: '节能环保清单' }],
+    fields: [{ id: 'f_eco_1', name: '节能产品名称', section: '节能环保清单' }],
+  }, rawOutline));
+  assert.equal(activeWithForm.has('1'), true, '通用模板填写空标题壳仍留商务模板管线由 generated body 补齐');
+  assert.equal(activeWithForm.has('5'), true, '含实质待填字段的双模态章节走原生商务模板管线');
+  assert.equal(isEffectiveHtmlBodyLeaf(rawOutline[3], activeWithForm), false);
+
+  const activeTitleOnly = new Set(collectActiveBidTemplateChapterIds({
+    chapters: [{ id: '1', title: '投标函' }, { id: '5', title: '节能环保清单' }],
+    fields: [],
+  }, rawOutline));
+  assert.equal(activeTitleOnly.has('5'), false, '无字段无表格的空标题壳双模态章节自动降级为受限 HTML 管线');
+  assert.equal(isEffectiveHtmlBodyLeaf(rawOutline[3], activeTitleOnly), true);
+
+  assert.equal(detectHasOwnCostEngineer({ employees: [{ name: '王工', position: '注册造价工程师' }] }), true);
+  assert.equal(detectHasOwnCostEngineer({ employees: [{ name: '李工', introduction: '持有一级造价工程师执业资格' }] }), true);
+  assert.equal(detectHasOwnCostEngineer({ employees: [{ name: '赵工', position: '施工员' }] }), false);
+
+  const parsedTables = parseSubmittedHtmlTables(
+    loadCheerio('<!-- yibiao:block -->\n<table id="t_m"><caption>单价措施项目清单与计价表</caption><thead><tr><th rowspan="2">序号</th><th colspan="2">金额（元）</th></tr><tr><th>单价</th><th>合价</th></tr></thead><tbody><tr><td>1</td><td>100.00</td><td>200.00</td></tr></tbody></table>', null, false),
+  );
+  assert.equal(parsedTables[0]?.caption, '单价措施项目清单与计价表');
+  assert.equal(parsedTables[0]?.logical_col_count, 3);
+  assert.equal(parsedTables[0]?.empty_header_cell_count, 0);
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yibiao-orchestrator-check-'));
   try {
     const docxPath = path.join(tempDir, 'sample.docx');
     fs.writeFileSync(docxPath, createSampleAppendixDocxBuffer());
     const specs = extractAppendixSpecs(
-      filteredTech,
+      rawOutline,
       { units: new Map([['sample.docx', { count: 4 }]]) },
       { resolveWorkspaceFilePath: file => path.join(tempDir, file) },
     );
-    const appSpec = specs['3-app'];
-    assert.ok(appSpec, '应从 .docx 切出 engineering-appendix 二维规格');
-    assert.equal(appSpec.tables_2d.length, 1);
-    assert.equal(appSpec.tables_2d[0].logical_col_count, 4);
-    assert.equal(appSpec.tables_2d[0].has_total_row, true);
-    assert.ok(appSpec.raw_text.includes('单位：人'));
+    assert.ok(specs['3-app']);
+    assert.equal(specs['3-app'].tables_2d[0].logical_col_count, 4);
+    assert.equal(specs['3-app'].tables_2d[0].has_total_row, true);
 
-    // 验证 HTML 二维表格与图片源码关联提取
     fs.mkdirSync(path.join(tempDir, '正文'), { recursive: true });
     fs.mkdirSync(path.join(tempDir, '图片'), { recursive: true });
     fs.writeFileSync(path.join(tempDir, '图片', 'chart.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
-    fs.writeFileSync(path.join(tempDir, '图片', 'chart.svg'), '<svg><text>横道图</text></svg>', 'utf8');
+    fs.writeFileSync(path.join(tempDir, '图片', 'chart.svg'), '<svg><rect fill="white" stroke="black"/><text>横道图</text></svg>', 'utf8');
     fs.writeFileSync(path.join(tempDir, '图片', '源码映射.json'), JSON.stringify({ '图片/chart.png': '图片/chart.svg' }), 'utf8');
     fs.writeFileSync(
       path.join(tempDir, '正文', '3-app.html'),
       '<!-- yibiao:block -->\n<table><thead><tr><th rowspan="2">工种</th><th colspan="2">施工阶段</th></tr><tr><th>准备</th><th>主体</th></tr></thead><tbody><tr><td>木工</td><td>5</td><td>15</td></tr><tr><td colspan="1">合计</td><td>5</td><td>15</td></tr></tbody></table>\n<!-- yibiao:block -->\n<figure id="fig1" data-yb-generation="svgImage" data-yb-size="wide" data-yb-fit="contain"><img alt="进度图" data-yb-asset-ref="图片/chart.png"><figcaption>施工横道图</figcaption><template data-yb-role="prompt">横道图</template></figure>',
       'utf8',
     );
-    const artifacts = buildSubmittedSectionArtifacts(tempDir, [{ id: '3-app', number: '1.2', title: '劳动力计划表', file: '正文/3-app.html' }], specs);
-    assert.equal(artifacts.length, 1);
-    assert.equal(artifacts[0].structure_errors.length, 0);
-    assert.equal(artifacts[0].tables[0].logical_col_count, 3);
-    assert.deepEqual(artifacts[0].tables[0].header_rows[1], ['工种', '准备', '主体']);
-    assert.equal(artifacts[0].figures[0].asset_exists, true);
-    assert.equal(artifacts[0].image_sources.length, 1);
-    assert.equal(artifacts[0].image_sources[0].path, '图片/chart.svg');
+    const inspected = inspectSectionArtifact(
+      tempDir,
+      { id: '3-app', number: '1.2', title: '劳动力计划表', file: '正文/3-app.html' },
+      { checkStructure: true, checkSourceCompleteness: true, checkTable2DGrid: true, darkBidMonochromeCheck: true },
+    );
+    assert.deepEqual(inspected.issues, []);
+
+    const contractRes = validateArtifactContract({
+      contract: { requireSectionHtml: true, checkTable2DGrid: true, darkBidMonochromeCheck: true },
+      contentBodyDir: tempDir,
+      targetNodes: [{ id: '3-app', number: '1.2', title: '劳动力计划表', file: '正文/3-app.html' }],
+    });
+    assert.equal(contractRes.valid, true);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
-/** 验证缺失 orchestrator.wasm 时直接抛出明确错误，绝不静默兜底。 */
-function testMissingWasmThrows() {
-  const previousEnv = process.env.YIBIAO_ORCHESTRATOR_WASM_PATH;
-  try {
-    process.env.YIBIAO_ORCHESTRATOR_WASM_PATH = path.join(os.tmpdir(), `non-existent-${Date.now()}.wasm`);
-    orchestrator.resetOrchestratorCache();
-    assert.throws(
-      () => orchestrator.startSchedule({ outline: [] }),
-      /缺少专项指南模块 orchestrator\.wasm/,
-      '缺失 orchestrator.wasm 时必须直接抛出明确错误',
-    );
-  } finally {
-    if (previousEnv === undefined) delete process.env.YIBIAO_ORCHESTRATOR_WASM_PATH;
-    else process.env.YIBIAO_ORCHESTRATOR_WASM_PATH = previousEnv;
-    orchestrator.resetOrchestratorCache();
+// 6. 验证基于显式 fact_ref 绑定的报价重代入：只改绑定字段与联动项，绝不误伤包含相同金额子串的业绩合同额！
+async function testFactRefResubstitutionIsolation() {
+  let savedEntries = null;
+  let renderedValues = null;
+  const mockStore = {
+    hasBidTemplate: () => true,
+    readBidTemplateFields: () => ({
+      fields: [
+        {
+          id: 'f_bid_num',
+          name: '投标总价（小写）',
+          kind: 'text',
+          fill_by: 'ai',
+          value: '2250493.98',
+          fact_ref: { fact_key: 'bid_total_amount', form: 'amount' },
+        },
+        {
+          id: 'f_bid_up',
+          name: '投标总价（大写）',
+          kind: 'text',
+          fill_by: 'ai',
+          value: '贰佰贰拾伍万零肆佰玖拾叁元玖角捌分',
+          link: { source: 'f_bid_num', form: 'uppercase' },
+        },
+        {
+          id: 'f_perf_contains',
+          name: '类似业绩一合同金额',
+          kind: 'text',
+          fill_by: 'ai',
+          value: '12250493.98元',
+        },
+        {
+          id: 'f_perf_equal',
+          name: '类似业绩二合同金额',
+          kind: 'text',
+          fill_by: 'ai',
+          value: '2250493.98',
+        },
+      ],
+    }),
+    saveBidTemplateFieldValues(entries) {
+      savedEntries = entries;
+    },
+    getBidTemplateRelativePath: () => 'technical-plan/bid-template.docx',
+    getBidTemplateBaseRelativePath: () => 'technical-plan/bid-template-blank.docx',
+    readRulePageTables: () => null,
+    loadTechnicalPlan: () => ({ outlineData: { outline: [] } }),
+  };
+
+  const syncRes = await resubstituteBusinessTemplateFacts({
+    workspaceStore: mockStore,
+    credentialLibraryService: { load: () => ({ images: [] }) },
+    openXmlHelperService: {
+      async runJob(job) {
+        renderedValues = job.request.values;
+      },
+    },
+    runtimeFacts: {
+      bid_total_amount: {
+        status: 'ready',
+        value: '2180000.00',
+        uppercase: '贰佰壹拾捌万元整',
+        cents: 218000000,
+        updatedAt: new Date().toISOString(),
+      },
+    },
+    businessFillState: { phase: 'completed', status: 'success' },
+  });
+
+  assert.equal(syncRes.synced, true);
+  assert.equal(savedEntries.f_bid_num.value, '2180000.00');
+  assert.equal(savedEntries.f_bid_up.value, '贰佰壹拾捌万元整');
+  assert.equal(savedEntries.f_perf_contains.value, '12250493.98元', '包含旧报价子串的业绩合同金额严禁被篡改');
+  assert.equal(savedEntries.f_perf_equal.value, '2250493.98', '数值碰巧相等的未绑定业绩金额严禁被篡改');
+  assert.ok(Array.isArray(renderedValues) && renderedValues.some(v => v.id === 'f_bid_num' && v.value === '2180000.00'));
+}
+
+// 7. 验证开标分项一览表与开标一览表专项规则、分项计价整数分核算、标段包号透传及键值型开标一览表构建。
+function testItemizedPricingAndBidOpeningSummaryRules() {
+  const itemizedTargets = [{
+    id: 'n_itemized',
+    number: '7',
+    title: '开标分项一览表',
+    description: '分项报价明细',
+    chapterPath: '开标分项一览表',
+    file: '正文/n_itemized.html',
+    hasRestoredDraft: false,
+  }];
+  const summaryTargets = [{
+    id: 'n_summary',
+    number: '6',
+    title: '开标一览表',
+    description: '唱标总价汇总',
+    chapterPath: '开标一览表',
+    file: '正文/n_summary.html',
+    hasRestoredDraft: false,
+  }];
+
+  // 单标段与多标段包号提示词与严格 Schema 编译验证
+  for (const multiSection of [false, true]) {
+    const ctx = makeProjectContext({
+      targetNodes: itemizedTargets,
+      globalFactsMode: 'fabricate',
+      bidSectionMode: multiSection ? 'multiple' : 'single',
+      ...(multiSection ? {
+        selectedBidSection: {
+          id: 'sec-2',
+          index: 2,
+          unit: '包',
+          title: '第2包：消防物联网前端终端',
+          headLine: '第二包 消防物联网前端终端采购',
+          description: '新增20家单位终端',
+        },
+      } : {}),
+    });
+    const execRules = orchestrator.getGuideExecutionRules({ ruleId: 'itemized-pricing', projectContext: ctx });
+    const stage = execRules.stages[0];
+    if (multiSection) {
+      assert.ok(stage.prompt.includes('第2包：消防物联网前端终端'));
+    } else {
+      assert.ok(stage.prompt.includes('单标段整包投标') && stage.prompt.includes('`/`'));
+    }
+    const valRules = orchestrator.getGuideValidationRules({
+      ruleId: 'itemized-pricing',
+      stage: stage.stage,
+      hardRuleKeys: stage.validationConfig.hardRuleKeys,
+      agentReviewKeys: stage.validationConfig.agentReviewKeys,
+      projectContext: ctx,
+    });
+    assertValidJsonSchemas(valRules, `itemized-pricing(multi=${multiSection})`);
+    assert.deepEqual(valRules.hardRules.artifactContract.requiredProducedFacts, ['bid_total_amount']);
+
+    // 验证实际工具 calculate_price_schedule 产出的 JSON 严格通过 WASM 返回的 Schema
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'yibiao-price-schedule-'));
+    try {
+      fs.mkdirSync(path.join(tempDir, '专项数据'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tempDir, '专项数据', 'itemized-pricing-input.json'),
+        JSON.stringify({
+          project_name: '西青区消防物联网系统新增联网单位项目',
+          project_code: 'ZJGP-2023-B-1093',
+          package_number: multiSection ? '第2包' : '/',
+          max_bid_limit_yuan: 722250,
+          items: [
+            {
+              seq: '1',
+              category: '一、软件平台数据对接',
+              name: '消防物联网平台数据对接',
+              brand: '易标测试',
+              model: '定制V1.0',
+              manufacturer: '易标测试科技有限公司',
+              origin: '上海市',
+              product_attribute: '无',
+              unit: '项',
+              quantity: 1,
+              unit_price_yuan: 48000,
+              remark: '',
+            },
+            {
+              seq: '2',
+              category: '二、前端采集设备',
+              name: '用户信息传输装置',
+              brand: '海湾安全',
+              model: 'GST-GM9200',
+              manufacturer: '海湾安全技术有限公司',
+              origin: '河北省',
+              product_attribute: '无',
+              unit: '台',
+              quantity: 20,
+              unit_price_yuan: 3200,
+              remark: '',
+            },
+            {
+              seq: '3',
+              category: '三、链路服务',
+              name: '物联网卡通讯服务',
+              brand: '中国移动',
+              model: '100M/月',
+              manufacturer: '中国移动通信集团天津有限公司',
+              origin: '天津市',
+              product_attribute: '无',
+              unit: '张',
+              quantity: 170,
+              period_multiplier: 12,
+              unit_price_yuan: 5,
+              remark: '含1年流量',
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      const calcRes = executeBoqPriceCalculation(
+        { mode: 'calculate_price_schedule' },
+        { contentBodyDir: tempDir, sessionWorkspaceDir: tempDir },
+      );
+      // 48000 + 20*3200(64000) + 170*12*5(10200) = 122200.00
+      assert.equal(calcRes.summary.bid_total, '122200.00');
+      assert.equal(calcRes.bid_total_amount.value, '122200.00');
+      assert.equal(calcRes.bid_total_amount.uppercase, '壹拾贰万贰仟贰佰元整');
+
+      const ajv = new Ajv({ allErrors: true, strict: true });
+      const validateComputed = ajv.compile(valRules.hardRules.jsonSchemas.itemized_pricing_computed_schema.schema);
+      const computedDisk = JSON.parse(fs.readFileSync(path.join(tempDir, '专项数据', 'itemized-pricing-computed.json'), 'utf8'));
+      assert.equal(validateComputed(computedDisk), true, JSON.stringify(validateComputed.errors));
+
+      // 超采购预算必须直接拦截并给出下浮系数
+      assert.throws(
+        () => executeBoqPriceCalculation(
+          { mode: 'calculate_price_schedule', max_bid_limit_yuan: 100000 },
+          { contentBodyDir: tempDir, sessionWorkspaceDir: tempDir },
+        ),
+        /超出采购预算\/最高限价/,
+      );
+
+      // 验证十进制精确四舍五入（1.05 * 2.3 = 2.415 -> 2.42 元，不发生 IEEE-754 浮点少算 1 分钱漏过 2.41 限价）
+      fs.writeFileSync(
+        path.join(tempDir, '专项数据', 'decimal-half-up-input.json'),
+        JSON.stringify({
+          project_name: '十进制精度核验项目',
+          items: [
+            { seq: '1', name: '信号线缆', unit: 'km', quantity: 2.3, unit_price_yuan: 1.05 },
+          ],
+        }),
+        'utf8',
+      );
+      const halfUpRes = executeBoqPriceCalculation(
+        { mode: 'calculate_price_schedule', input_file: '专项数据/decimal-half-up-input.json' },
+        { contentBodyDir: tempDir, sessionWorkspaceDir: tempDir },
+      );
+      assert.equal(halfUpRes.summary.bid_total, '2.42');
+      assert.throws(
+        () => executeBoqPriceCalculation(
+          {
+            mode: 'calculate_price_schedule',
+            input_file: '专项数据/decimal-half-up-input.json',
+            max_bid_limit_yuan: 2.41,
+          },
+          { contentBodyDir: tempDir, sessionWorkspaceDir: tempDir },
+        ),
+        /超出采购预算\/最高限价/,
+      );
+
+      // 验证键值型（headerColumn，无顶部列名表头）开标一览表构建并通过 checkTable2DGrid
+      executeRestrictedHtmlBuild({
+        section_id: 'n_summary',
+        mode: 'write_full',
+        blocks: [
+          { type: 'paragraph', text: '项目编号：ZJGP-2023-B-1093    包号：/' },
+          {
+            type: 'table',
+            preset: 'headerColumn',
+            caption: '开标一览表',
+            body_rows: [
+              ['项目名称', '西青区消防物联网系统新增联网单位项目'],
+              ['投标总报价（小写）', '122200.00元'],
+              ['投标总报价（大写）', '壹拾贰万贰仟贰佰元整'],
+              ['建设期', '签订合同之日起6个月'],
+              ['质保期', '验收合格之日起1年'],
+            ],
+          },
+          { type: 'paragraph', text: '投标人代表签字：________    投标人名称（公章）：易标测试科技有限公司' },
+        ],
+      }, { contentBodyDir: tempDir, sessionWorkspaceDir: tempDir });
+
+      const summaryInspected = inspectSectionArtifact(
+        tempDir,
+        { id: 'n_summary', number: '6', title: '开标一览表', file: '正文/n_summary.html' },
+        { checkStructure: true, checkSourceCompleteness: true, checkTable2DGrid: true },
+      );
+      assert.deepEqual(summaryInspected.issues, []);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  // 验证开标一览表执行与验收规则（含 runtime.facts 挂载）
+  for (const globalFactsMode of ['fabricate', 'placeholder', 'omit']) {
+    const summaryCtx = makeProjectContext({ targetNodes: summaryTargets, globalFactsMode });
+    const summaryExec = orchestrator.getGuideExecutionRules({ ruleId: 'bid-opening-summary', projectContext: summaryCtx });
+    assert.ok(summaryExec.requiredMaterials.includes('runtime.facts'));
+    assert.ok(summaryExec.requiredMaterials.includes('tender.originals'));
+    const stage = summaryExec.stages[0];
+    const summaryVal = orchestrator.getGuideValidationRules({
+      ruleId: 'bid-opening-summary',
+      stage: stage.stage,
+      hardRuleKeys: stage.validationConfig.hardRuleKeys,
+      agentReviewKeys: stage.validationConfig.agentReviewKeys,
+      projectContext: summaryCtx,
+    });
+    assertValidJsonSchemas(summaryVal, `bid-opening-summary(${globalFactsMode})`, { allowEmpty: true });
+    assert.deepEqual(summaryVal.hardRules.artifactContract.requiredProducedFacts, ['bid_total_amount']);
   }
 }
 
-function main() {
-  const initial = testStartSchedule();
-  testGetExecutionPlan();
-  testSubmitExecutionResult(initial);
-  testOpenSourceHelpers();
-  testMissingWasmThrows();
-  console.log('[check-orchestrator] 全部闭源调度协议、分级校验、二维切片与缺失报错自检通过。');
+// 8. 验证 energy-eco-list（节能环保清单）双模态规则：有原生 Word 模板走按章切片填空（含 blank Schema），无模板走财库〔2019〕9/18/19号文标准受限 HTML。
+function testEnergyEcoListDualModeRules() {
+  // 分支 A：有原生 Word 模板表单（hasTemplateForm = true）
+  const tplCtx = makeProjectContext({
+    mode: 'single-section',
+    userRequirement: '无节能环保认证证书，非必填项留空',
+    targetNodes: [{
+      id: 'n_eco_tpl',
+      number: '6',
+      title: '第六章 节能环保清单',
+      description: '节能产品、环境标志产品明细表',
+      chapterPath: '第六章 节能环保清单',
+      file: '正文/n_eco_tpl.html',
+      hasRestoredDraft: false,
+      hasTemplateForm: true,
+    }],
+  });
+  const tplExec = orchestrator.getGuideExecutionRules({ ruleId: 'energy-eco-list', projectContext: tplCtx });
+  assert.ok(tplExec.requiredMaterials.includes('bid_template.fields'));
+  assert.ok(tplExec.requiredTools.includes('business-and-rule-validator'));
+  assert.deepEqual(tplExec.prepareOutputFiles, ['商务模版填写结果.json']);
+  const tplStage = tplExec.stages[0];
+  assert.equal(tplStage.stage, 'fill');
+  assert.equal(tplStage.beforeStageTool?.options?.action, 'check-scoped-empty-fill-shortcut');
+  assert.equal(tplStage.afterStageTool?.options?.action, 'commit-scoped-fill');
+  assert.ok(tplStage.prompt.includes('blank') && tplStage.prompt.includes('财库〔2019〕9号'));
+  assert.ok(tplStage.prompt.includes('无节能环保认证证书，非必填项留空'));
+
+  const tplVal = orchestrator.getGuideValidationRules({
+    ruleId: 'energy-eco-list',
+    stage: tplStage.stage,
+    hardRuleKeys: tplStage.validationConfig.hardRuleKeys,
+    agentReviewKeys: tplStage.validationConfig.agentReviewKeys,
+    projectContext: tplCtx,
+  });
+  assertValidJsonSchemas(tplVal, 'energy-eco-list(template-fill)');
+  assert.equal(tplVal.hardRules.artifactContract.businessValidationKind, 'business-fill');
+  const ajv = new Ajv({ allErrors: true, strict: true });
+  const validateFill = ajv.compile(tplVal.hardRules.jsonSchemas.business_fill_schema.schema);
+  assert.equal(validateFill({
+    values: [{ name: '项目包号', value: '/' }],
+    rows: [],
+    unresolved: [],
+    blank: [{ name: '节能产品名称', reason: '非强制优惠选填项无认证证书佐证留空' }],
+  }), true, JSON.stringify(validateFill.errors));
+
+  // 分支 B：无原生 Word 模板表单（hasTemplateForm = false）
+  const htmlCtx = makeProjectContext({
+    isDarkBid: true,
+    targetNodes: [{
+      id: 'n_eco_html',
+      number: '6',
+      title: '第六章 节能环保清单',
+      description: '节能产品、环境标志产品明细表',
+      chapterPath: '第六章 节能环保清单',
+      file: '正文/n_eco_html.html',
+      hasRestoredDraft: false,
+      hasTemplateForm: false,
+    }],
+  });
+  const htmlExec = orchestrator.getGuideExecutionRules({ ruleId: 'energy-eco-list', projectContext: htmlCtx });
+  assert.ok(htmlExec.requiredTools.includes('restricted-html-builder'));
+  const htmlStage = htmlExec.stages[0];
+  assert.equal(htmlStage.stage, 'generate');
+  assert.equal(htmlStage.beforeStageTool, undefined);
+  const htmlVal = orchestrator.getGuideValidationRules({
+    ruleId: 'energy-eco-list',
+    stage: htmlStage.stage,
+    hardRuleKeys: htmlStage.validationConfig.hardRuleKeys,
+    agentReviewKeys: htmlStage.validationConfig.agentReviewKeys,
+    projectContext: htmlCtx,
+  });
+  assertValidJsonSchemas(htmlVal, 'energy-eco-list(section-html)', { allowEmpty: true });
+  assert.equal(htmlVal.hardRules.artifactContract.requireSectionHtml, true);
+  assert.equal(htmlVal.hardRules.artifactContract.darkBidMonochromeCheck, true);
 }
 
-main();
+async function main() {
+  testMissingAndCorruptedWasmThrows();
+  testGuideDeclarations();
+  testEngineeringAppendixRules();
+  testPricedBoqRules();
+  testClientCatalogAndInspectorHelpers();
+  await testFactRefResubstitutionIsolation();
+  testItemizedPricingAndBidOpeningSummaryRules();
+  testEnergyEcoListDualModeRules();
+  console.log('[check-orchestrator] 专项指南纯规则三接口、全分支 Ajv 严格 Schema、双模态商务规则、二维原表切片与 fact_ref 精确重代入隔离自检全部通过。');
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

@@ -86,8 +86,9 @@ static class RestrictedHtmlDocumentRenderer
         public Wp.Paragraph? StartBlock { get; set; }
     }
 
-    /// <summary>整本导出中商务模版章节所在页面组的取值；其余为 true / false 表示是否套用模板页面。</summary>
+    /// <summary>整本导出中商务模版章节所在页面组的取值；external: 前缀为独立外部 Word 章节页面组；其余为 true / false 表示是否套用模板页面。</summary>
     const string BusinessPageTemplate = "business";
+    const string ExternalPagePrefix = "external:";
 
     // 正文、商务占位和程序提示统一使用；不带说明的“【待填写】”同样计数。
     const string PendingMarkPrefix = "【待填写";
@@ -104,11 +105,12 @@ static class RestrictedHtmlDocumentRenderer
         ChromeAssets? chrome = null,
         bool wholeDocument = false,
         IReadOnlyDictionary<string, string>? assetTypes = null,
-        BusinessTemplateSource? businessTemplate = null)
+        BusinessTemplateSource? businessTemplate = null,
+        IReadOnlyList<ExternalChapterSource>? externalChapters = null)
     {
         chrome ??= ChromeAssets.Empty;
         var assets = new FigureAssets(assetTypes);
-        if (wholeDocument) return RenderWholeDocument(assetRoot, outputPath, html, exportFormat, chrome, assets, businessTemplate);
+        if (wholeDocument) return RenderWholeDocument(assetRoot, outputPath, html, exportFormat, chrome, assets, businessTemplate, externalChapters);
         var format = new FormatReader(exportFormat);
         var prepared = PrepareHtml(html, format);
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
@@ -134,7 +136,7 @@ static class RestrictedHtmlDocumentRenderer
     /// 在同一 Word 包内转换各样式范围，共享图片关系；仅在页面范围切换时分节。
     /// 商务模版章节以空的 business 范围标记，按模版原样并入，单独成页面组并使用模版的页面设置。
     /// </summary>
-    static RenderResult RenderWholeDocument(string assetRoot, string outputPath, string html, JsonElement exportFormat, ChromeAssets chrome, FigureAssets assets, BusinessTemplateSource? businessTemplate)
+    static RenderResult RenderWholeDocument(string assetRoot, string outputPath, string html, JsonElement exportFormat, ChromeAssets chrome, FigureAssets assets, BusinessTemplateSource? businessTemplate, IReadOnlyList<ExternalChapterSource>? externalChapters = null)
     {
         var format = new FormatReader(exportFormat);
         // 纸张、方向、双栏、页边距和一级标题另起页始终全文生效；各级标题外观由模板样式范围控制，基础配置仅保留编号格式以与整本目录序号一致。
@@ -162,6 +164,20 @@ static class RestrictedHtmlDocumentRenderer
         var mainPart = document.MainDocumentPart!;
         var body = mainPart.Document!.Body!;
         using var merger = businessTemplate is null ? null : BusinessTemplateMerger.Open(businessTemplate, mainPart);
+        var externalMergers = new Dictionary<string, BusinessTemplateMerger>(StringComparer.Ordinal);
+        try
+        {
+        if (externalChapters is { Count: > 0 })
+        {
+            for (var extIdx = 0; extIdx < externalChapters.Count; extIdx++)
+            {
+                var ext = externalChapters[extIdx];
+                if (!externalMergers.ContainsKey(ext.Id))
+                {
+                    externalMergers[ext.Id] = BusinessTemplateMerger.OpenExternal(ext, extIdx, mainPart);
+                }
+            }
+        }
         var result = new List<OpenXmlElement>();
         var blockCount = 0;
         var index = 0;
@@ -172,9 +188,11 @@ static class RestrictedHtmlDocumentRenderer
         {
             var pageKind = ranges[index].GetAttribute("data-yb-export-page-template") ?? "false";
             var businessPage = pageKind == BusinessPageTemplate;
-            // 模版页面的页眉页脚沿用样式范围：范围为全文时组内范围都套用模板，否则留空。
-            var pageTemplate = businessPage
-                ? ranges.Skip(index).TakeWhile(item => item.GetAttribute("data-yb-export-page-template") == BusinessPageTemplate)
+            var externalPage = pageKind.StartsWith(ExternalPagePrefix, StringComparison.Ordinal);
+            var externalId = externalPage ? pageKind[ExternalPagePrefix.Length..] : "";
+            // 模版页面与外部文档页面的页眉页脚沿用样式范围：范围为全文时组内范围都套用模板，否则留空。
+            var pageTemplate = businessPage || externalPage
+                ? ranges.Skip(index).TakeWhile(item => (item.GetAttribute("data-yb-export-page-template") ?? "false") == pageKind)
                     .Any(item => item.GetAttribute("data-yb-export-template") == "true")
                 : pageKind == "true";
             var pageFormat = pageTemplate ? format : basic;
@@ -184,6 +202,14 @@ static class RestrictedHtmlDocumentRenderer
             {
                 (merger ?? throw new InvalidOperationException("整本导出缺少商务模版")).ApplyPageSettings(section, pageTemplate && chrome.HasLayout);
             }
+            else if (externalPage)
+            {
+                if (!externalMergers.TryGetValue(externalId, out var extMerger))
+                {
+                    throw new InvalidOperationException($"整本导出缺少外部 Word 章节：{externalId}");
+                }
+                extMerger.ApplyPageSettings(section, pageTemplate && chrome.HasLayout);
+            }
             AddEmptyChromeReferences(mainPart, section);
             WordStructure.RemoveChildren<Wp.PageNumberType>(section);
             if (result.Count == 0 && format.Bool(format.Section("page"), "page_number_enabled", false))
@@ -191,9 +217,62 @@ static class RestrictedHtmlDocumentRenderer
             var pageElements = new List<OpenXmlElement>();
             var afterChapter = false;
             var afterGenerated = false;
+            var pendingPageBreak = false;
             do
             {
                 var range = ranges[index++];
+                var externalChapterId = range.GetAttribute("data-yb-external-chapter");
+                if (!string.IsNullOrEmpty(externalChapterId))
+                {
+                    if (!externalMergers.TryGetValue(externalChapterId, out var extMerger))
+                    {
+                        throw new InvalidOperationException($"整本导出缺少外部 Word 章节：{externalChapterId}");
+                    }
+                    var level = int.TryParse(range.GetAttribute("data-yb-business-level"), out var parsedLevel) ? parsedLevel : 1;
+                    var front = range.GetAttribute("data-yb-front-page") == "true";
+                    var useTemplate = range.GetAttribute("data-yb-export-template") == "true";
+                    var outlineNumber = range.GetAttribute("data-yb-outline-number");
+                    var unifyNumber = !front && !string.IsNullOrWhiteSpace(outlineNumber);
+                    var movedStartPageNumber = false;
+                    Wp.SectionProperties BuildExternalInternalSection(Wp.SectionProperties sourceSect)
+                    {
+                        var internalSect = (Wp.SectionProperties)section.CloneNode(true);
+                        if (!movedStartPageNumber)
+                        {
+                            movedStartPageNumber = true;
+                            WordStructure.RemoveChildren<Wp.PageNumberType>(section);
+                        }
+                        else
+                        {
+                            WordStructure.RemoveChildren<Wp.PageNumberType>(internalSect);
+                        }
+                        BusinessTemplateMerger.ApplySectionPageSettings(internalSect, sourceSect, pageTemplate && chrome.HasLayout, copySectionType: true);
+                        return internalSect;
+                    }
+                    var extStartOnNewPage = afterChapter && (pendingPageBreak || afterGenerated || (level == 1 && level1PageBreak));
+                    pageElements.AddRange(extMerger.ImportChapter(
+                        externalChapterId,
+                        range.GetAttribute("data-yb-business-title") ?? "",
+                        level,
+                        stripLeadingPageBreak: !afterChapter,
+                        startOnNewPage: extStartOnNewPage,
+                        out var extTrailingBreak,
+                        new PageAnchorRequest(
+                            SplitAnchorIds(range.GetAttribute("data-yb-anchor-start")),
+                            SplitAnchorIds(range.GetAttribute("data-yb-anchor-end")),
+                            NextAnchorId),
+                        OutlineNumberText(outlineNumber, format, level),
+                        !useTemplate || front ? null : title => ApplyHeadingLook(title, format, level, firstLineTwips: -1),
+                        withTitle: true,
+                        trimTrailingBlank: true,
+                        removeHeadingNumbers: unifyNumber,
+                        autoInsertTitleIfUnmatched: true,
+                        buildInternalSection: BuildExternalInternalSection));
+                    afterChapter = true;
+                    afterGenerated = false;
+                    pendingPageBreak = extTrailingBreak;
+                    continue;
+                }
                 var chapterId = range.GetAttribute("data-yb-business-chapter");
                 if (!string.IsNullOrEmpty(chapterId))
                 {
@@ -201,8 +280,8 @@ static class RestrictedHtmlDocumentRenderer
                     var generated = range.GetAttribute("data-yb-generated");
                     if (!businessPage && generated is null) throw new InvalidOperationException("商务模版章节必须位于 business 页面范围");
                     // 组首或父目录标题之后的章节去掉开头分页；相邻章节之间保留模版自带的分页。
-                    // attach 另起一页，body 紧接所挂章节；商务生成模板之后的章节，以及开启一级标题另起页时的一级章节，章首另起一页。
-                    // 下一个范围是商务生成模板时去掉章末空段，避免空白页、正文不接在标题后。
+                    // attach 另起一页，body 紧接所挂章节；商务生成模板之后的章节、前章末尾原带分页符的章节，以及开启一级标题另起页时的一级章节，章首另起一页。
+                    // 所有导出章节统一去掉章末预留空段，避免填完内容后空行溢到下一页撑出空白页。
                     // 标题段外观跟随模板样式范围（data-yb-export-template）；封面等前置页和无标题正文始终保持模版原样。
                     // 商务章节编号由 data-yb-outline-number 控制：非空时去掉原模板标题编号并按导出模板前插统一编号，为空时保留原模板标题编号。
                     var level = int.TryParse(range.GetAttribute("data-yb-business-level"), out var parsedLevel) ? parsedLevel : 1;
@@ -214,7 +293,7 @@ static class RestrictedHtmlDocumentRenderer
                     {
                         "attach" => pageElements.Count > 0,
                         "body" => false,
-                        _ => afterChapter && (afterGenerated || (level == 1 && level1PageBreak)),
+                        _ => afterChapter && (pendingPageBreak || afterGenerated || (level == 1 && level1PageBreak)),
                     };
                     pageElements.AddRange(merger!.ImportChapter(
                         chapterId,
@@ -222,6 +301,7 @@ static class RestrictedHtmlDocumentRenderer
                         level,
                         stripLeadingPageBreak: generated is null && !afterChapter,
                         startOnNewPage: startOnNewPage,
+                        out var chapterTrailingBreak,
                         new PageAnchorRequest(
                             SplitAnchorIds(range.GetAttribute("data-yb-anchor-start")),
                             SplitAnchorIds(range.GetAttribute("data-yb-anchor-end")),
@@ -229,14 +309,17 @@ static class RestrictedHtmlDocumentRenderer
                         OutlineNumberText(outlineNumber, format, level),
                         !useTemplate || front || generated == "body" ? null : title => ApplyHeadingLook(title, format, level, firstLineTwips: -1),
                         withTitle: generated != "body",
-                        trimTrailingBlank: index < ranges.Count && ranges[index].GetAttribute("data-yb-generated") is not null,
+                        trimTrailingBlank: true,
                         removeHeadingNumbers: unifyNumber));
                     afterChapter = true;
                     afterGenerated = generated is not null;
+                    pendingPageBreak = generated == "body" ? (pendingPageBreak || chapterTrailingBreak) : chapterTrailingBreak;
                     continue;
                 }
+                var applyPendingBreak = pendingPageBreak && pageElements.Count > 0;
                 afterChapter = false;
                 afterGenerated = false;
+                pendingPageBreak = false;
                 var rangeFormat = range.GetAttribute("data-yb-export-template") == "true" ? format : basic;
                 WordStructure.ClearContent(body);
                 body.AppendChild(section.CloneNode(true));
@@ -252,6 +335,10 @@ static class RestrictedHtmlDocumentRenderer
                     toc = new TocState(tocSdt, tocSdt.PreviousSibling() as Wp.Paragraph ?? throw new InvalidOperationException("目录缺少标题"), rangeFormat);
                 }
                 ApplyFormatting(document, rangeFormat, prepared.Tables, rangeOnly: true);
+                if (applyPendingBreak)
+                {
+                    BusinessTemplateMerger.StartOnNewPage(body);
+                }
                 foreach (var element in body.ChildElements.Where(item => item is not Wp.SectionProperties).ToList())
                 {
                     pageElements.Add(WordStructure.Detach(element));
@@ -262,7 +349,7 @@ static class RestrictedHtmlDocumentRenderer
             WordStructure.ClearContent(body);
             body.Append(pageElements);
             body.AppendChild(section);
-            if (!businessPage && !ChapterFrameEnabled(pageFormat)) ApplyTwoColumnHeadingSections(mainPart, body, pageFormat);
+            if (!businessPage && !externalPage && !ChapterFrameEnabled(pageFormat)) ApplyTwoColumnHeadingSections(mainPart, body, pageFormat);
             RemoveLeadingPageBreak(body);
             if (toc is { StartBlock: null } && ReferenceEquals(toc.Sdt.Parent, body)) PlaceTableOfContents(toc);
             // 同一页面范围内的父标题和正文连续；仅在模板页面切换时另起一页。
@@ -292,14 +379,20 @@ static class RestrictedHtmlDocumentRenderer
         mainPart.Document.Save();
         foreach (var part in mainPart.HeaderParts) part.Header.Save();
         foreach (var part in mainPart.FooterParts) part.Footer.Save();
+        var allBusinessWarnings = (merger?.Warnings ?? []).Concat(externalMergers.Values.SelectMany(item => item.Warnings)).ToList();
         return new RenderResult(blockCount, CollectParagraphRoles(document), assets.Warnings)
         {
             BusinessFieldIds = merger?.FieldIds ?? [],
-            BusinessWarnings = merger?.Warnings ?? [],
+            BusinessWarnings = allBusinessWarnings,
             PendingMarkCount = CountPendingMarks(body),
             Toc = tocResult,
             PageRefs = pageRefs.Count > 0 || pageRefs.Anchors.Count > 0 ? pageRefs : null,
         };
+        }
+        finally
+        {
+            foreach (var extMerger in externalMergers.Values) extMerger.Dispose();
+        }
     }
 
     /// <summary>

@@ -2,10 +2,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { getWorkspaceDir, getWorkspaceDatabasePath } = require('../utils/paths.cjs');
 const { ensureDiagnosisSource } = require('./diagnosisSourceService.cjs');
-const { isHtmlBodyMode, numberOutline } = require('./technicalPlanOutline.cjs');
+const { isEffectiveHtmlBodyLeaf, numberOutline } = require('./technicalPlanOutline.cjs');
 
 const BID_DOCUMENT_ADJUSTMENT_KEY = 'technical-plan-document-adjustment';
-const CONTENT_TASK_KEY = 'technical-plan-content-generation';
 
 // 当前树顺序决定编号，正文文件始终按稳定节点 ID 寻址。
 function adjustmentSections(items = [], prefix = '') {
@@ -18,12 +17,13 @@ function adjustmentSections(items = [], prefix = '') {
 }
 
 // 每次发送要求重新解析正式路径；只提供位置和结构，不复制业务文件。
-async function buildAdjustmentContext({ app, workspaceStore, agentService }) {
+async function buildAdjustmentContext({ app, workspaceStore }) {
   const plan = workspaceStore.loadTechnicalPlan();
   const projectDir = workspaceStore.getContentWordOutputDir();
   const workspaceRoot = getWorkspaceDir(app);
   const sourceDir = await ensureDiagnosisSource(app);
-  const bodyDir = agentService.loadPersistentTask(CONTENT_TASK_KEY)?.paths.workspaceDir || '';
+  const candidateBodyDir = workspaceStore.getContentBodyDir();
+  const bodyDir = fs.existsSync(candidateBodyDir) ? candidateBodyDir : '';
   const available = file => fs.existsSync(file) ? file : '';
   const paths = {
     数据库: getWorkspaceDatabasePath(app),
@@ -56,7 +56,7 @@ const OUTLINE_FILE = '项目目录.json';
 const MATERIALS_FILE = '材料与存储.md';
 
 // 精简目录树：只留身份、编号、标题、描述和处理方式，AI 叶子带正文文件；非 AI 节点内容以数据库为准，不复制。
-function compactOutline(items = []) {
+function compactOutline(items = [], activeBusinessChapterIds = null) {
   return items.map(item => {
     const leaf = !item.children?.length;
     return {
@@ -64,8 +64,8 @@ function compactOutline(items = []) {
       ...(item.description ? { description: item.description } : {}),
       ...(leaf ? { content_mode: item.content_mode } : {}),
       ...(item.rule_basis ? { rule_basis: item.rule_basis } : {}),
-      ...(leaf && isHtmlBodyMode(item.content_mode) ? { file: `正文/${encodeURIComponent(item.id)}.html` } : {}),
-      ...(leaf ? {} : { children: compactOutline(item.children) }),
+      ...(leaf && isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds) ? { file: `正文/${encodeURIComponent(item.id)}.html` } : {}),
+      ...(leaf ? {} : { children: compactOutline(item.children, activeBusinessChapterIds) }),
     };
   });
 }
@@ -73,7 +73,10 @@ function compactOutline(items = []) {
 // 目录和材料说明作为输入文件按最新数据重写（Runtime 登记保护），不随每条要求进入持久会话的上下文。
 // 材料按数据类型写明权威数据和本轮结束后程序自动完成的处理，Agent 据此划定自己的职责，不再去求证派生产物。
 function buildAdjustmentFiles(context) {
-  const outline = { project_name: context.plan.outlineData?.project_name, outline: compactOutline(numberOutline(context.plan.outlineData?.outline)) };
+  const outline = {
+    project_name: context.plan.outlineData?.project_name,
+    outline: compactOutline(numberOutline(context.plan.outlineData?.outline), context.plan.bidTemplateChapterIds),
+  };
   const materials = `# 材料与存储
 
 ## 正式材料位置
@@ -161,5 +164,5 @@ ${items.join('\n')}
 只修改上述小节，未要求调整的内容和图片保持不变。${sectionWords ? `新写的小节每节约 ${sectionWords} 字。` : ''}`;
 }
 
-module.exports = { BID_DOCUMENT_ADJUSTMENT_KEY, CONTENT_TASK_KEY, adjustmentSections,
+module.exports = { BID_DOCUMENT_ADJUSTMENT_KEY, adjustmentSections,
   buildAdjustmentContext, buildAdjustmentFiles, adjustmentWorkspaceInstructions, buildAdjustmentPrompt, buildSectionRequirement };

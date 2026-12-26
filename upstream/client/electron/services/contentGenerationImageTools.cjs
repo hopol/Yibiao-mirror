@@ -100,16 +100,14 @@ function imageReferenceEdit(html, image, assetRef) {
   return { start: offset, end: offset, newText: ` ${text}` };
 }
 
-// 并发源码模型只处理当前图片；HTML 与 SVG 三子引擎均按正文画框固定设计尺寸出图，专项阶段可追加指南约束。
-function buildImageSourcePrompt(kind, frameSize, svgMode = 'diagram', imagePromptAppendix = '') {
+// 构造与具体画框尺寸无关的固定子引擎 system 提示词，使同一引擎不同比例的配图共享前缀缓存。
+function buildImageSourceSystemPrompt(kind, svgMode = 'diagram', imagePromptAppendix = '') {
   const withAppendix = text => (String(imagePromptAppendix || '').trim() ? `${text}\n\n${String(imagePromptAppendix).trim()}` : text);
-  const height = { square: 1240, wide: 827, tall: 1653, panorama: 698 }[frameSize];
-  if (!height) throw new Error(`${kind.toUpperCase()} 配图必须提供合法的 frame_size：square、wide、tall 或 panorama`);
   const common = '你负责生成投标文件中一张独立配图的源码。只返回源码，不输出 Markdown 围栏或解释。仅使用本次请求提供的内容和数据，不虚构具体数值、型号、品牌或承诺；你没有检索、文件写入或渲染工具，不负责正文编排、生成其他图片或回填正文。';
   if (kind === 'svg') {
     if (svgMode === 'infographic') {
       return withAppendix(`${common}
-生成纯 AntV Infographic 缩进 DSL 源码（严禁输出 HTML、SVG 标签、CSS 或 Markdown 代码围栏）。当前画框比例为 ${frameSize}（1240×${height}），程序由本地离线 AntV Infographic 引擎自动排版并按 2 倍像素输出。
+生成纯 AntV Infographic 缩进 DSL 源码（严禁输出 HTML、SVG 标签、CSS 或 Markdown 代码围栏）。按用户消息指定的画框比例与固定像素尺寸构图，程序由本地离线 AntV Infographic 引擎自动排版并按 2 倍像素输出。
 语法规则：
 1. 第一行必须为 "infographic <模板名>"，模板名严格从下方精选列表中任选一个最契合内容与画框比例的模板，严禁自造模板名。
 2. 统一使用 2 空格缩进，对象字段为 "键 值"，数组项以 "- " 开头；中文标签精炼（4～12 字），说明文字简短清晰（8～24 字），每个模块不超过 2 行要点，避免塞入大段文字。
@@ -148,7 +146,7 @@ data
     }
     if (svgMode === 'anatomy') {
       return withAppendix(`${common}
-生成一段纯 JavaScript 构图脚本函数体（严禁写 import/export、严禁 Markdown 围栏）。程序会将你的脚本包裹在 (function(kit, width, height) { ... }) 中本地执行，当前 width=1240、height=${height}（画框比例 ${frameSize}），你必须通过 return kit.bidFigureSvg(...) 返回完整亮色 3D 等轴测工程图 <svg> 字符串。
+生成一段纯 JavaScript 构图脚本函数体（严禁写 import/export、严禁 Markdown 围栏）。程序会将你的脚本包裹在 (function(kit, width, height) { ... }) 中本地执行（具体画框比例与 width、height 像素值见用户消息），你必须通过 return kit.bidFigureSvg(...) 返回完整亮色 3D 等轴测工程图 <svg> 字符串。
 
 可用 kit 核心 API（内置 3D 等轴测数学投影引擎，坐标系 x 向右前、y 向左前、z 向上）：
 - 投影适配：const proj = kit.fitProjection(samplePoints3D, width, height, { pad: 150, headroom: 105, azimuth: 45, elevation: 30 })（当左右放中文引出标注时 pad 至少 150～190，headroom 留 105 给顶部标题，底部为图例留出空间）
@@ -203,21 +201,40 @@ return kit.bidFigureSvg({
 });`);
     }
     return withAppendix(`${common}
-生成完整独立的出版级蓝图风纯 SVG 文档，根节点必须是 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 ${height}" width="1240" height="${height}">…</svg>；不输出 HTML/body 外壳，不使用 <script>、外部字体或网络图片。
-画布比例为 ${frameSize}，固定坐标系为 1240×${height}，四周留约 40px 安全边距（内容集中在 x: 40..1200、y: 40..${height - 40}），程序按 2 倍像素输出。有效图形应均衡铺满主体空间，避免底部或四周大片留白。
+生成完整独立的出版级蓝图风纯 SVG 文档，根节点必须是 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 H" width="1240" height="H">…</svg>（其中 H 为用户消息指定的画布像素高度）；不输出 HTML/body 外壳，不使用 <script>、外部字体或网络图片。
+按用户消息给定的画布比例与固定坐标系（1240×H）排布，四周留约 40px 安全边距（内容集中在 x: 40..1200、y: 40..(H-40)），程序按 2 倍像素输出。有效图形应均衡铺满主体空间，避免底部或四周大片留白。
 
 出版级专业设计规范（反廉价卡片、彻底杜绝穿框压线）：
-1. 视觉风格：干净纸白底（#ffffff），4px 网格对齐，节点采用 1px～1.5px 精细描边与克制圆角（rx="8"），禁止厚重投影、花哨渐变和廉价仪表盘块。采用深石板灰文字（#0f172a 主字 / #475569 辅字）、单一商务主色（#1d4ed8，浅底 #eff6ff）+ 最多 1 个辅助语义色（#0f766e 或 #d97706）。
-2. 信息密度与精炼：主节点建议 ≤ 9 个、主要连线 ≤ 12 条；每个节点只放精炼标题 + 最多 1 行简短副标（不把大段清单堆进一个方框）。严禁使用仅含标题的等大空白矩形网格敷衍绘图。
-3. 严格正交圆角连线 + 白底胶囊线标：非同轴节点必须走带圆角（r=8）的水平/垂直正交折线，禁止斜线随意穿越节点；平行连线间距 ≥ 12px；连线箭头使用 <marker> 定义。凡是放在连线上或跨线的文字说明（如“通过”“退回整改”“心跳上报”），必须先在文字正下方垫一个不透明白色圆角矩形（<rect fill="#ffffff" stroke="#cbd5e1" rx="6"/>），严禁裸字压线！
+1. 视觉风格：干净纸白底（#ffffff），节点采用 1px～1.5px 精细描边与克制圆角（rx="8"），禁止厚重投影、花哨渐变和廉价仪表盘块。采用深石板灰文字（#0f172a 主字 / #475569 辅字）、单一商务主色（#1d4ed8，浅底 #eff6ff）+ 最多 1 个辅助语义色（#0f766e 或 #d97706）。
+2. 信息密度与预设节点尺寸档位（直接套用标准档位排布，无需逐字做算术公式验算）：主节点建议 ≤ 9 个、主要连线 ≤ 12 条；常规单行/短副标节点直接选用 240×92（字数略多用 280×96），三行说明节点选用 300×116，菱形判断框选用 240×96；连线白底胶囊标签直接选用 128×40（2～4 字）或 160×40（5～6 字）。严禁使用仅含标题的等大空白矩形网格敷衍绘图。
+3. 正交圆角连线与充裕跨层/胶囊净距：非同轴节点走带圆角（r=8）的水平/垂直正交折线，禁止斜线穿越节点，连线箭头使用 <marker> 定义；横向相邻节点净距 ≥ 48px，纵向跨层节点净距 ≥ 80px（两层之间含连线胶囊标签时层间净距留 ≥ 96px）。凡连线上的文字说明必须垫不透明白底圆角胶囊（<rect fill="#ffffff" stroke="#cbd5e1" rx="6"/>），胶囊居中置于连线直线段中点，与任何节点框边或菱形斜边保持 ≥ 14px 净距，严禁贴靠框边或压住菱形尖角！
 4. 严格四层 Z-order 绘制顺序：源码必须严格按 <g id="layer-bg">（白底、分区浅底与标题）→ <g id="layer-links">（所有连线与箭头）→ <g id="layer-nodes">（所有实体节点框）→ <g id="layer-labels">（白底胶囊与全部文字）分层排列，从结构上杜绝线条穿字、矩形盖字。
-5. 硬性中文容器宽度公式：盛放文字的 <rect> 宽度必须 ≥ 单行最长字符数 × 字号 × 1.35 + 48，上下内边距 ≥ 24px；字体使用 font-family="Microsoft YaHei, PingFang SC, Noto Sans SC, sans-serif"，正文与节点字号 ≥ 22px，主标题 32～36px，长文本用 <tspan> 手动换行且行距 ≥ 字号 × 1.35，保证所有文字绝不顶破边框、不重叠、不越界。`);
+5. 精炼文字排版：字体固定 font-family="Microsoft YaHei, PingFang SC, Noto Sans SC, sans-serif"，主标题 32～36px、节点正文 22px、副标与胶囊文字 20～22px；节点单行文案控制在 8～10 字以内（超出用 <tspan dy="30"> 换两行）并在预设框内居中排布，保证文字不顶破边框、不重叠、不越界。`);
   }
   return withAppendix(`${common}
 生成完整独立 HTML 文档，用于排版类与数据统计图表类配图（如甘特图、时间轴图、界面原型图、热力图、散点图、瀑布图、箱线图、仪表图等），可用 HTML/CSS 与内嵌图表图形，不受正文受限 HTML 标签限制；不使用脚本、外部资源或网络依赖。
-画布比例为 ${frameSize}，固定设计尺寸为1240×${height}px，以 body 为画布，宽高包含程序统一设置的四周40px内边距，内部可用区域为1160×${height - 80}px；程序按2倍像素输出。保持 body 的 Flex/Grid 布局，不额外包一层画布或重复添加外层边距。
+按用户消息指定的画布比例与固定设计尺寸（1240×H px）排版，以 body 为画布，宽高包含程序统一设置的四周40px内边距，内部可用区域为 1160×(H-80) px；程序按2倍像素输出。保持 body 的 Flex/Grid 布局，不额外包一层画布或重复添加外层边距。
 采用正式简洁的配色、清晰层次、统一字体和线条，正文及节点文字不小于24px。标题和主体共同利用可用空间，主体用 Flex/Grid 分配剩余高度，卡片、节点及图形均衡分布，不在底部留下大块空白。
 内容不得侵入边距或超出画布，不通过无意义文字、拉伸图形、仅含标题的空卡片或整体缩小内容填满版面，不用隐藏溢出来掩盖裁切。`);
+}
+
+// 拼装当前配图的画框比例、像素尺寸约束与具体内容要求作为首条 user 消息。
+function buildImageFrameUserPrompt(kind, frameSize, svgMode = 'diagram', prompt = '') {
+  const height = { square: 1240, wide: 827, tall: 1653, panorama: 698 }[frameSize];
+  if (!height) throw new Error(`${kind.toUpperCase()} 配图必须提供合法的 frame_size：square、wide、tall 或 panorama`);
+  let frameInstruction;
+  if (kind === 'svg') {
+    if (svgMode === 'infographic') {
+      frameInstruction = `本次画框比例：${frameSize}（固定设计尺寸 1240×${height}）。`;
+    } else if (svgMode === 'anatomy') {
+      frameInstruction = `本次画框比例：${frameSize}（运行时传入 width=1240、height=${height}，标注纵向安全范围建议控制在 140..${height - 110}）。`;
+    } else {
+      frameInstruction = `本次画框比例：${frameSize}，固定画布尺寸 1240×${height}（根节点属性写 viewBox="0 0 1240 ${height}" width="1240" height="${height}"，安全内容区域 x: 40..1200、y: 40..${height - 40}）。`;
+    }
+  } else {
+    frameInstruction = `本次画框比例：${frameSize}，固定设计尺寸 1240×${height}px（含四周 40px 内边距，内部可用区域 1160×${height - 80}px）。`;
+  }
+  return `${frameInstruction}\n\n配图内容要求：\n${prompt}`;
 }
 
 // 图片与独立源码均保存在当前工作区；源码生成使用文本队列，转图复用本地 Coding 转图并发队列。
@@ -235,10 +252,10 @@ function createContentGenerationImageTools({
   imageKinds = [], registerImageKinds = imageKinds, imagePromptAppendix = '', aiImagePromptAppendix = '',
   getImageConfig = () => ({ imageKinds, imagePromptAppendix, aiImagePromptAppendix }),
   sections = [], getSections = () => sections, beforeApply = () => {}, failTask = () => {},
-  taskDir = TASK_DIR, listDir = LIST_DIR, resourceWorkspaceDir,
+  taskDir = TASK_DIR, listDir = LIST_DIR, resourceWorkspaceDir, contentBodyDir,
 }, { Type, workspaceDir: taskWorkspaceDir }) {
-  // 调整会话把任务清单留在自己的工作区，正文、图片和源码保留正式资源根。
-  const workspaceDir = resourceWorkspaceDir || taskWorkspaceDir;
+  // 调整会话或分类会话把任务清单留在自己的工作区，正文、图片和源码统一落在共享正式资源根 contentBodyDir。
+  const workspaceDir = contentBodyDir || resourceWorkspaceDir || taskWorkspaceDir;
   // 记录已耗尽过一轮内部自循环仍无法成图的 image_id，限制最多 1 次简化换图重绘。
   const exhaustedImageIds = new Set();
   // 跨多批 wait=false 非阻塞投递共享的在途配图会话，在 wait=true 汇合或任务中止时释放。
@@ -405,8 +422,9 @@ function createContentGenerationImageTools({
     const extractKind = kind === 'svg' ? svg_mode : kind;
     const ext = kind === 'html' ? '.html' : SVG_MODE_EXTENSIONS[svg_mode];
     const logKind = kind === 'svg' ? `svg-${svg_mode}` : kind;
-    const systemPrompt = buildImageSourcePrompt(kind, frame_size, svg_mode, promptAppendix);
-    let messages = [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }];
+    const systemPrompt = buildImageSourceSystemPrompt(kind, svg_mode, promptAppendix);
+    const userPrompt = buildImageFrameUserPrompt(kind, frame_size, svg_mode, prompt);
+    let messages = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }];
     let bestCandidate = null;
     let lastError = '';
 
@@ -430,7 +448,7 @@ function createContentGenerationImageTools({
         if (attempt < CODING_SOURCE_MAX_REPAIRS) {
           messages = [
             { role: 'system', content: systemPrompt },
-            { role: 'user', content: prompt },
+            { role: 'user', content: userPrompt },
             { role: 'assistant', content: response },
             { role: 'user', content: `上一版输出未能提取有效源码：${lastError}\n请在上一版内容基础上修正格式与完整性问题，只返回完整的纯源码，不要输出 Markdown 代码围栏或任何解释文字。` },
           ];
@@ -449,7 +467,7 @@ function createContentGenerationImageTools({
         if (attempt < CODING_SOURCE_MAX_REPAIRS) {
           messages = [
             { role: 'system', content: systemPrompt },
-            { role: 'user', content: prompt },
+            { role: 'user', content: userPrompt },
             { role: 'assistant', content: source },
             { role: 'user', content: `上一版源码本地转图渲染失败：${lastError}\n请在上一版源码基础上修正该报错，保持原有准确内容与画框尺寸不变，只返回修正后的完整源码，不要输出 Markdown 代码围栏或解释。` },
           ];
@@ -465,7 +483,7 @@ function createContentGenerationImageTools({
       if (attempt < CODING_SOURCE_MAX_REPAIRS) {
         messages = [
           { role: 'system', content: systemPrompt },
-          { role: 'user', content: prompt },
+          { role: 'user', content: userPrompt },
           { role: 'assistant', content: source },
           { role: 'user', content: `本地渲染版面体检发现以下排版问题：\n- ${issues.join('\n- ')}\n请在上一版源码基础上仅针对上述问题做最小必要修正（保持原有准确数据、主体结构与画框比例不变），只返回修正后的完整源码，不要输出 Markdown 代码围栏或解释。` },
         ];
@@ -528,7 +546,7 @@ function createContentGenerationImageTools({
         if (completedImage(current, image)) {
           Object.assign(result, { status: 'skipped', stage: 'complete', asset_ref: current.asset_ref });
         } else {
-          const fatal = await processImage(image, result, guard.signal);
+          const fatal = await processImage(image, result, guard.signal, current);
           if (fatal && !batchFatalError) batchFatalError = fatal;
           guard.success();
           if (result.status === 'success') {
@@ -613,7 +631,7 @@ function createContentGenerationImageTools({
           if (completedImage(current, image)) {
             Object.assign(result, { status: 'skipped', stage: 'complete', asset_ref: current.asset_ref });
           } else {
-            const fatal = await processImage(image, result, session.guard.signal);
+            const fatal = await processImage(image, result, session.guard.signal, current);
             if (fatal && !session.fatalError) session.fatalError = fatal;
             session.guard.success();
             if (result.status === 'success') {
@@ -705,7 +723,7 @@ function createContentGenerationImageTools({
   const sourceLabel = sourceKinds.map(kind => kind.toUpperCase()).join('/');
   const generateDescription = [
     `读取 ${taskFile('images')} 中的全部图片任务并提交生成，格式为 {"images":[{"image_id":"清单标识","kind":"${imageKindList(registerImageKinds)}","prompt":"…"}]}。image_id 原样使用正文图片清单标识，文件内唯一；kind 须属于当前阶段允许的配图方式。`,
-    hasAi ? `AI 项 prompt 按主体、可见元素、视角景别与构图、环境光线依次正向描述画面，写出区分本图的具体视觉元素，保留与正文画框一致的宽高比例及构图方向；画面形式由 style 决定，不写冲突的风格描述，品牌、水印和无关文字的限制由程序统一追加，无须重复罗列。AI 项必填 size：逐图依据正文 data-yb-size 选择对应比例的具体尺寸，square=1:1、wide=3:2、tall=3:4、panorama=16:9，当前金龙 gpt-image-2-1k 的 tall 使用 768x1024，不得传画框名称或省略尺寸；必填 style，按该图 template 中注明的画面形式选择：${AI_IMAGE_STYLE_OPTIONS}；可选 title 为简短图名。` : '',
+    hasAi ? `AI 项 prompt 按主体、可见元素、视角景别与构图、环境光线依次正向描述画面，写出区分本图的具体视觉元素，保留与正文画框一致的宽高比例及构图方向；画面形式由 style 决定，不写冲突的风格描述，品牌、水印和无关文字的限制由程序统一追加，无须重复罗列。AI 项必填 style，按该图 template 中注明的画面形式选择：${AI_IMAGE_STYLE_OPTIONS}；可选 title 为简短图名；生图尺寸由程序按对应正文 figure 的 data-yb-size 画框比例与当前生图服务自动匹配，不得填写 size。` : '',
     sourceKinds.length ? `${sourceLabel} 项必填 frame_size（与正文 figure 的 data-yb-size 一致）${hasSvg ? '；SVG 项另必填 svg_mode（按配图类型对照表.md 中 svg: 后的子模式填写 infographic、diagram 或 anatomy：infographic=AntV信息图DSL，diagram=出版级蓝图纯SVG，anatomy=iso-kit 3D等轴测工程图脚本）' : ''}，prompt 写明图片类型、表达目的、主要对象/分区/节点及其空间或逻辑关系、准确内容和数据，保留与正文画框一致的宽高比例及构图方向，不只给文件路径或要求模型检索。` : '',
     `${skipNote}${TASK_FILE_WRITING}`,
     `${[hasAi && 'AI 使用生图队列', sourceKinds.length && `${sourceLabel} 使用文本队列生成源码并自动进入本地 Coding 转图队列（工具内自动完成源码提取校验、报错修复与版面优化）`].filter(Boolean).join('，')}；超限自动排队。`,
@@ -791,13 +809,17 @@ function createContentGenerationImageTools({
       if (!currentKinds.length) throw new Error('当前阶段未开启图片生成');
       const { images } = readTaskFile(taskWorkspaceDir, 'images', taskDir, currentKinds);
       const wait = !allowAsyncBatch || params?.wait !== false;
-      return submitOrJoinImageFlight(images, wait, toolSignal, onUpdate, async (image, result, combinedSignal) => {
-        const { image_id, kind, prompt, frame_size, svg_mode } = image;
-        if (kind === 'ai') {
+      return submitOrJoinImageFlight(images, wait, toolSignal, onUpdate, async (image, result, combinedSignal, current) => {
+        if (image.kind === 'ai') {
           const { image_id: _id, kind: _kind, regenerate: _regenerate, ...params } = image;
           const aiAppendix = String(aiPromptAppendix || '').trim();
           const finalPrompt = aiAppendix ? `${params.prompt}\n\n${aiAppendix}` : params.prompt;
-          const generated = await aiService.generateImage({ ...params, prompt: finalPrompt, signal: combinedSignal });
+          const generated = await aiService.generateImage({
+            ...params,
+            frame_size: current.frame_size,
+            prompt: finalPrompt,
+            signal: combinedSignal,
+          });
           combinedSignal.throwIfAborted();
           // 生图服务的本地路径和预览地址只供程序复制，不写入模型上下文。
           Object.assign(result, { status: 'success', asset_ref: saveImage(fs.readFileSync(generated.file_path), path.extname(generated.file_path)) });
@@ -820,8 +842,9 @@ function createContentGenerationImageTools({
         async (_image, result, combinedSignal) => renderImage(result, combinedSignal));
     },
   }))];
-  return resourceWorkspaceDir ? tools.map(tool => ({
-    ...tool, description: `任务 JSON 和清单位于当前工作区；正文、图片及 source_file 相对路径属于正式资源根 ${resourceWorkspaceDir}。${tool.description}`,
+  const externalRoot = contentBodyDir || resourceWorkspaceDir;
+  return externalRoot && externalRoot !== taskWorkspaceDir ? tools.map(tool => ({
+    ...tool, description: `任务 JSON 和清单位于当前工作区；正文、图片及 source_file 相对路径属于正式资源根 ${externalRoot}。${tool.description}`,
   })) : tools;
 }
 

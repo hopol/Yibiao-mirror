@@ -824,6 +824,12 @@ export interface YibiaoBridge {
       markdown?: string;
     }>;
     removeOriginalPlanDocument: () => Promise<{ success: boolean; message?: string }>;
+    importPricedBoqDocument: (filePaths?: string[]) => Promise<{
+      success: boolean;
+      message?: string;
+      markdown?: string;
+    }>;
+    removePricedBoqDocument: () => Promise<{ success: boolean; message?: string }>;
     selectBidSection: (selectedSection: DetectedBidSection) => Promise<{ success: boolean; message?: string; markdown: string }>;
     readTenderMarkdown: () => Promise<string>;
     readContentWord: (sectionId: string) => Promise<Uint8Array | null>;
@@ -911,6 +917,7 @@ export interface YibiaoBridge {
     startBidAnalysis: (payload: BidAnalysisStartRequest) => Promise<BidAnalysisLaunchResult>;
     cancelPendingBidAnalysis: () => Promise<void>;
     startOutlineGeneration: (payload: unknown) => Promise<unknown>;
+    startOutlineNodeClassification: () => Promise<unknown>;
     confirmBusinessFillReview: (payload: { taskId: string } & BusinessFillReviewSubmission) => Promise<{ success: boolean }>;
     suppressBusinessFillReviewAutoConfirmation: (payload: { taskId: string }) => Promise<{ success: boolean }>;
     startBidTemplateExtraction: () => Promise<unknown>;

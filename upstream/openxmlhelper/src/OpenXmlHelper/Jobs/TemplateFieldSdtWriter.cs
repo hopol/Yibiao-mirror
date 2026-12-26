@@ -22,12 +22,14 @@ static class TemplateFieldSdtWriter
         var written = new List<OpenXmlElement>();
         if (candidate.Target is Wp.SdtRun existing)
         {
+            RelaxExactTableRowHeight(existing);
             UpdateExistingControl(existing, field, wordId, written);
             return written;
         }
 
         if (candidate.Target is Wp.SdtBlock existingBlock)
         {
+            RelaxExactTableRowHeight(existingBlock);
             UpdateExistingBlockControl(existingBlock, field, wordId, written);
             return written;
         }
@@ -37,6 +39,7 @@ static class TemplateFieldSdtWriter
             throw new InvalidOperationException($"候选位置已失效：{candidate.CandidateId}");
         }
 
+        RelaxExactTableRowHeight(paragraph);
         switch (candidate.Kind)
         {
             case TemplateFieldKinds.CheckboxGroup when candidate.TargetGroup is { Count: > 1 } group:
@@ -73,6 +76,7 @@ static class TemplateFieldSdtWriter
             throw new InvalidOperationException($"候选位置已失效：{candidate.CandidateId}");
         }
 
+        RelaxExactTableRowHeight(paragraph);
         var written = new List<OpenXmlElement>();
         var anchor = paragraph;
         var fallbackAnchor = candidate.FallbackTarget;
@@ -104,6 +108,7 @@ static class TemplateFieldSdtWriter
         Func<uint> nextDrawingId)
     {
         var written = new List<OpenXmlElement>();
+        RelaxExactTableRowHeight(control);
         var properties = control.GetFirstChild<Wp.SdtProperties>();
         // 原件自带控件处于占位显示时，Word 会把写入内容当作灰色占位，点击即清空。
         if (properties is not null) WordStructure.RemoveChildren<Wp.ShowingPlaceholder>(properties);
@@ -275,7 +280,21 @@ static class TemplateFieldSdtWriter
             default:
                 throw new InvalidOperationException($"模版字段 {name} 的控件类型不支持填写");
         }
+        if (control.Ancestors<Wp.TableCell>().FirstOrDefault() is { } cell)
+        {
+            var blankParagraphs = cell.Elements<Wp.Paragraph>().Where(IsBlankCellParagraph).ToList();
+            if (blankParagraphs.Count > 0) WordStructure.RemoveRange(blankParagraphs);
+        }
         FillFallback(control, name, [name]);
+    }
+
+    /// <summary>判断表格单元格内的段落是否为原模板预留撑高的纯空白回车段（无非空白文字、图片、控件、域或分节）。</summary>
+    static bool IsBlankCellParagraph(Wp.Paragraph paragraph)
+    {
+        if (paragraph.ParagraphProperties?.SectionProperties is not null) return false;
+        if (paragraph.Descendants<Wp.Text>().Any(text => !string.IsNullOrWhiteSpace(text.Text))) return false;
+        return !paragraph.Descendants().Any(item =>
+            item is Wp.Drawing or Wp.Picture or Wp.EmbeddedObject or Wp.SdtElement or Wp.FieldChar or Wp.SimpleField);
     }
 
     /// <summary>所在表格单元格设置了固定宽度时取单元格宽度（扣除默认左右边距），否则取版心宽度。</summary>
@@ -815,6 +834,17 @@ static class TemplateFieldSdtWriter
         }
         run.AppendChild(new Wp.Text(text) { Space = SpaceProcessingModeValues.Preserve });
         return run;
+    }
+
+    /// <summary>所在表格行设置了固定行高（Exact）时改为最小值（AtLeast），保持单行原高且多行或填图时不裁切。</summary>
+    static void RelaxExactTableRowHeight(OpenXmlElement anchor)
+    {
+        var rowHeight = anchor.Ancestors<Wp.TableRow>().FirstOrDefault()
+            ?.TableRowProperties?.GetFirstChild<Wp.TableRowHeight>();
+        if (rowHeight?.HeightType?.Value == Wp.HeightRuleValues.Exact)
+        {
+            rowHeight.HeightType = Wp.HeightRuleValues.AtLeast;
+        }
     }
 
     static string ReadRunText(Wp.Run run) => TemplateFieldScanner.RunText(run);
