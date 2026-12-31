@@ -2,9 +2,6 @@
  * 导出格式配置类型、编号格式选项和字号/字体映射表
  */
 
-/** 项目级模板样式范围；纸张、方向、双栏及页边距始终应用于整个文件。 */
-export type ExportTemplateScope = 'ai-only' | 'document';
-
 // ── 编号格式 ─────────────────────────────────────
 export const HEADING_NUMBERING_FORMAT_OPTIONS = [
   { value: 'outline-decimal', label: '数字连续多级编号（1.1.1）' },

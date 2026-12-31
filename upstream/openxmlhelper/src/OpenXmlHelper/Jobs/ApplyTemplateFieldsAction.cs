@@ -40,16 +40,16 @@ static class ApplyTemplateFieldsAction
             string preview;
             using (var document = WordprocessingDocument.Open(tempDocumentPath, true))
             {
-                var candidates = TemplateFieldScanner.Scan(document, chapterRanges);
                 var scope = ResolveScope(request.ScopeChapterIds, chapterRanges);
+                var (candidates, effectiveRequest) = TemplateTableExpander.ExpandAndRewrite(document, chapterRanges, scope, request);
                 // Agent 要去掉的原文、标题段、补充位置和候选归类统一收集校验错误，避免多处问题分多轮暴露。
                 var preWriteErrors = new List<string>();
-                var removals = TemplatePositionResolver.ResolveRemovals(request.Removals, candidates, preWriteErrors);
-                var headings = TemplateHeadings.Resolve(request.Headings, candidates, removals, preWriteErrors);
-                var positions = TemplatePositionResolver.Resolve(request.Positions, candidates, preWriteErrors, out var failedPositionIds);
-                CheckScope(scope, positions, removals, request.Headings, preWriteErrors);
+                var removals = TemplatePositionResolver.ResolveRemovals(effectiveRequest.Removals, candidates, preWriteErrors);
+                var headings = TemplateHeadings.Resolve(effectiveRequest.Headings, candidates, removals, preWriteErrors);
+                var positions = TemplatePositionResolver.Resolve(effectiveRequest.Positions, candidates, preWriteErrors, out var failedPositionIds);
+                CheckScope(scope, positions, removals, effectiveRequest.Headings, preWriteErrors);
                 PlaceTableSlots(candidates, headings);
-                var normalized = NormalizeSelections(request, candidates, scope, failedPositionIds, preWriteErrors);
+                var normalized = NormalizeSelections(effectiveRequest, candidates, scope, failedPositionIds, preWriteErrors);
                 CheckSelectedRanges(normalized.Select(item => item.Candidate).Concat(removals), preWriteErrors);
                 if (preWriteErrors.Count > 0)
                 {
@@ -57,7 +57,7 @@ static class ApplyTemplateFieldsAction
                 }
                 // 可重复条目按写入前的位置解析，条目内字段按条编号，写完字段后再加条目书签。
                 var repeats = TemplateRepeats.Resolve(
-                    request.Repeats,
+                    effectiveRequest.Repeats,
                     candidates,
                     normalized.Select(item => (item.Candidate, item.Selection.FillBy == TemplateFieldKinds.RuleFillBy)).ToList(),
                     headings);
@@ -105,9 +105,8 @@ static class ApplyTemplateFieldsAction
                             Subject = part.Subject,
                             Section = ResolveSection(item.Candidate),
                             FillBy = part.FillBy,
-                            // 人工字段的位置标签或 Agent 定的字段名符合扫描器的签字、签章、手印、盖章规则时，记为签章位置。
-                            Signature = part.FillBy == "manual"
-                                && (item.Candidate.SuggestedFillBy == "manual" || TemplateFieldScanner.SuggestFillBy(part.Name, "") == "manual")
+                            // 自动填写章节中的人工字段按规则限定为线下签字或盖章位置；整章人工填写章节不标记签章。
+                            Signature = part.FillBy == "manual" && item.Candidate.Chapter?.AutoFill != false
                                 ? true
                                 : null,
                             Instruction = part.Instruction,
@@ -230,7 +229,7 @@ static class ApplyTemplateFieldsAction
     {
         foreach (var candidate in candidates.Candidates.Where(item => item.Kind == TemplateFieldKinds.TableSlot))
         {
-            var index = candidates.Chapters.FindIndex(item => item.StartBlock == candidate.Chapter?.StartBlock);
+            var index = candidates.ChapterRanges.FindIndex(item => item.StartBlock == candidate.Chapter?.StartBlock);
             if (index < 0 || !ReferenceEquals(headings[index]?.Paragraph, candidate.Target)) continue;
             candidate.InsertAfter = true;
             candidate.Start += candidate.Length;
@@ -261,6 +260,7 @@ static class ApplyTemplateFieldsAction
             AutoFill = item.AutoFill,
             RulePage = item.RulePage,
             Heading = hasHeadings[index],
+            Orientation = item.Orientation,
             StartBlock = starts[index],
             EndBlock = index + 1 < starts.Count ? starts[index + 1] : blockCount,
         }).ToList();
@@ -393,9 +393,11 @@ static class ApplyTemplateFieldsAction
         foreach (var item in knownSelections)
         {
             var candidate = candidateMap[item.CandidateId];
-            if (candidate.FromPosition && IsRule(item) && candidate.Kind != TemplateFieldKinds.TableSlot)
+            var allowedRulePosition = candidate.Kind == TemplateFieldKinds.TableSlot
+                || (candidate.TableId is not null && candidate.Kind is TemplateFieldKinds.TextSpan or TemplateFieldKinds.InsertedBlank);
+            if (candidate.FromPosition && IsRule(item) && !allowedRulePosition)
             {
-                ruleErrors.Add($"{item.CandidateId} 是补充位置，只有 op=table 的位置能使用 fill_by=rule");
+                ruleErrors.Add($"{item.CandidateId} 是补充位置，只有 op=table 或表格单元格内的 op=span/insert 位置能使用 fill_by=rule");
             }
             else if (candidate.Kind == TemplateFieldKinds.TableSlot && !IsRule(item))
             {

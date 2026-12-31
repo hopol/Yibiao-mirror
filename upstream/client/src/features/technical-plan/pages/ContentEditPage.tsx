@@ -77,6 +77,9 @@ const statusLabels: Record<TreeStatus, string> = {
 
 const pendingModeDescriptions: Record<Exclude<OutlineContentMode, HtmlBodyOutlineContentMode>, string> = {
   'template-fill': '商务模版中没有该小节的章节（如招标文件为 PDF），导出时保留“待填写”提示，请导出后按招标文件格式补充。',
+  'bid-letter': '点击生成正文后，后台将结合投标总价与全局事实自动填写本投标书/投标函。',
+  'policy-declaration': '点击生成正文后，后台将核验企业资信与分项报价台账自动填写本政策声明函。',
+  'product-config-list': '点击生成正文后，后台将对齐已核定分项报价台账自动填写本产品配置清单。',
   'energy-eco-list': '点击生成正文后，后台将结合企业资信库与招标文件自动填写本清单。',
   'rule-page': '商务模版中没有该小节的章节（如招标文件为 PDF），导出时保留“待填写”提示，请导出后按招标文件要求逐项编制并填写页码。',
   'directory-generate': '导出时根据实际页码自动生成目录。',
@@ -179,21 +182,12 @@ function buildTocPreviewEntries(items: OutlineItem[], headings: ExportFormatConf
   const firstToc = flat.find(({ item }) => !item.children?.length && item.content_mode === 'directory-generate')?.item;
   const tocId = firstToc?.id;
   const tocTopIndex = tocId ? flat.findIndex(({ item, level }) => level === 1 && item.id === tocId) : -1;
-  const frontCount = tocTopIndex >= 0
-    ? flat.slice(0, tocTopIndex + 1).filter(({ level }) => level === 1).length
-    : 0;
 
   return flat
     .map((entry, index) => ({ ...entry, index }))
     .filter(({ item, index }) => index > tocTopIndex && item.id !== tocId)
     .map(({ item, level }) => {
-      let exportNumber = item.number || '';
-      if (frontCount > 0 && exportNumber) {
-        const [first, ...rest] = exportNumber.split('.');
-        const shifted = Number(first) - frontCount;
-        exportNumber = shifted > 0 ? [shifted, ...rest].join('.') : exportNumber;
-      }
-      const displayTitle = formatOutlineTitle(exportNumber, item.title, headings[Math.min(level - 1, 5)]);
+      const displayTitle = formatOutlineTitle(item.number || '', item.title, headings[Math.min(level - 1, 5)]);
       return {
         id: item.id,
         item,
@@ -475,7 +469,7 @@ function ContentEditPage({
   const modeCounts = allLeaves.reduce<Record<OutlineContentMode, number>>((counts, item) => {
     if (item.content_mode && !(!isEffectiveHtmlBodyContentLeaf(item, businessChapterIds) && businessChapterIds.has(item.id))) counts[item.content_mode] += 1;
     return counts;
-  }, { 'ai-generate': 0, 'template-fill': 0, 'priced-boq': 0, 'bid-opening-summary': 0, 'itemized-pricing': 0, 'energy-eco-list': 0, 'engineering-appendix': 0, 'rule-page': 0, 'directory-generate': 0, 'manual-fill': 0, unclassified: 0 });
+  }, { 'ai-generate': 0, 'template-fill': 0, 'bid-letter': 0, 'policy-declaration': 0, 'product-config-list': 0, 'priced-boq': 0, 'bid-opening-summary': 0, 'itemized-pricing': 0, 'energy-eco-list': 0, 'engineering-appendix': 0, 'rule-page': 0, 'directory-generate': 0, 'manual-fill': 0, unclassified: 0 });
   const pendingCount = modeCounts['template-fill'] + modeCounts['rule-page'] + modeCounts['manual-fill'];
   const progress = leaves.length ? Math.round((completedCount / leaves.length) * 100) : 0;
   const planningTotal = contentStats?.planning_total || aiLeafCount;
@@ -1328,7 +1322,7 @@ function ContentEditPage({
           <div className="content-reader-head">
             <div>
               <span className="section-kicker">正文内容</span>
-              <strong>{selectedItem ? `${selectedItem.number} ${selectedItem.title}` : '选择小节'}</strong>
+              <strong>{selectedItem ? [selectedItem.number, selectedItem.title].filter(Boolean).join(' ') : '选择小节'}</strong>
               <p>{selectedItem?.description || '选择左侧目录项查看生成正文。'}</p>
             </div>
             <div className="content-reader-actions">
@@ -1513,7 +1507,7 @@ function ContentEditPage({
           <Dialog.Content className="content-regenerate-card">
             <div className="content-regenerate-card-head">
               <span className="section-kicker">重新生成</span>
-              <Dialog.Title>{requirementItem?.number} {requirementItem?.title}</Dialog.Title>
+              <Dialog.Title>{requirementItem ? [requirementItem.number, requirementItem.title].filter(Boolean).join(' ') : ''}</Dialog.Title>
               <Dialog.Description>输入本次重新生成的具体要求，AI 会只覆盖当前小节正文。</Dialog.Description>
             </div>
             <textarea
@@ -1527,9 +1521,15 @@ function ContentEditPage({
                     ? '例如：将投标总报价控制在预算的95%左右，调整核心设备品牌与单价。'
                     : requirementItem?.content_mode === 'bid-opening-summary'
                       ? '例如：核对交货期、质保期与备注说明，保持报价与分项一览表一致。'
-                      : requirementItem?.content_mode === 'energy-eco-list'
-                        ? '例如：按资信库认证证书填报获证节能或环境标志产品明细，无认证产品保持空白。'
-                        : '例如：强化实施步骤，减少背景描述，突出设备配置与运维响应。'}
+                      : requirementItem?.content_mode === 'bid-letter'
+                        ? '例如：核对大小写投标总价、交付期、投标有效期与授权代表签署信息。'
+                        : requirementItem?.content_mode === 'policy-declaration'
+                          ? '例如：按企业规模与制造商划型如实填报声明函，不满足政策条件时保持不适用说明或空白。'
+                          : requirementItem?.content_mode === 'product-config-list'
+                            ? '例如：对齐分项报价表逐项填报全部所投产品品牌、规格型号、数量及确定性配置参数。'
+                            : requirementItem?.content_mode === 'energy-eco-list'
+                              ? '例如：按资信库认证证书填报获证节能或环境标志产品明细，无认证产品保持空白。'
+                              : '例如：强化实施步骤，减少背景描述，突出设备配置与运维响应。'}
             />
             <div className="content-regenerate-actions">
               <Dialog.Close className="secondary-action" type="button">取消</Dialog.Close>

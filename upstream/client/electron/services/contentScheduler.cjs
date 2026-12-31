@@ -39,6 +39,11 @@ function isPauseError(err) {
   return err?.code === CONTENT_GENERATION_PAUSED || err?.code === AI_QUEUE_SCOPE_PAUSED;
 }
 
+// 解析正文规划调度器的最大并发 Agent 数，直接复用用户设置的文本并发上限（不额外二次封顶）。
+function resolveMaxConcurrentAgents(aiConfig = {}) {
+  return Math.max(1, Math.round(Number(aiConfig?.concurrency_limit) || 10));
+}
+
 // 合并内置规则层与专项指南的双源分类声明与固定流程声明。
 function loadMergedDeclarations({ orchestratorService, hasSpecializedModes }) {
   const builtin = contentRules.getBuiltinDeclarations();
@@ -244,7 +249,12 @@ function buildExecutionPlan({
     }
 
     if (hasBidTemplate) {
-      const residualBusinessIds = [...activeBusinessChapterSet].filter(id => !claimedSpecializedBusinessIds.has(id));
+      const rulePageLeafIds = leaves
+        .filter(({ item }) => item.content_mode === 'rule-page')
+        .map(({ item }) => item.id);
+      const rulePageIdSet = new Set(rulePageLeafIds);
+      const residualBusinessIds = [...activeBusinessChapterSet]
+        .filter(id => !claimedSpecializedBusinessIds.has(id) && !rulePageIdSet.has(id));
       if (businessFillIncomplete && residualBusinessIds.length > 0) {
         for (const id of residualBusinessIds) addNodeToTask('template-fill', id, 'business-template');
       }
@@ -252,8 +262,7 @@ function buildExecutionPlan({
         hasRulePageChapters(workspaceStore, outline)
         && (regenerate || prevRuntime.rule_page?.phase !== 'completed' || prevRuntime.rule_page?.status === 'error' || !workspaceStore.readRulePageTables())
       ) {
-        const rpIds = leaves.filter(({ item }) => item.content_mode === 'rule-page').map(({ item }) => item.id);
-        for (const id of rpIds) addNodeToTask('rule-page', id, 'rule-table');
+        for (const id of rulePageLeafIds) addNodeToTask('rule-page', id, 'rule-table');
       }
     }
   }
@@ -331,6 +340,25 @@ function buildExecutionPlan({
     taskA.requiredFacts = taskA.requiredFacts.filter((factKey) => {
       const producers = factProducersInOutline.get(factKey);
       return Boolean(producers && producers.size > 0);
+    });
+  }
+
+  // 拓扑去冗余：若分类任务 T 同时依赖上游分类 A 与 B，且 B 依赖 A 并仅复述 A 已产出的动态事实（无额外新事实产出），
+  // 说明 B 属于同源下游二次确认节点（如同时存在分项报价表与开标一览表），移除 T 对 B 的冗余等待以便并行启动。
+  const catTaskById = new Map(categoryTasks.map(t => [t.taskId, t]));
+  for (const taskT of categoryTasks) {
+    if (taskT.dependsOnTaskIds.length < 2) continue;
+    const depSet = new Set(taskT.dependsOnTaskIds);
+    taskT.dependsOnTaskIds = taskT.dependsOnTaskIds.filter((depIdB) => {
+      const taskB = catTaskById.get(depIdB);
+      if (!taskB || !taskB.producedFacts.length) return true;
+      const redundant = taskB.dependsOnTaskIds.some((depIdA) => {
+        if (!depSet.has(depIdA)) return false;
+        const taskA = catTaskById.get(depIdA);
+        if (!taskA || !taskA.producedFacts.length) return false;
+        return taskB.producedFacts.every(fk => taskA.producedFacts.includes(fk));
+      });
+      return !redundant;
     });
   }
 
@@ -476,8 +504,7 @@ async function runContentSchedule({
   });
 
   const aiConfig = aiService?.getConfig ? aiService.getConfig() : {};
-  const textConcurrency = Math.max(1, Math.round(Number(aiConfig.concurrency_limit) || 10));
-  const maxConcurrentAgents = Math.max(1, Math.min(3, textConcurrency));
+  const maxConcurrentAgents = resolveMaxConcurrentAgents(aiConfig);
 
   const prevRuntime = regenerate ? {} : (initialPlan?.contentGenerationRuntime || {});
   const directGenerationIds = new Set(prevRuntime.direct_generation_item_ids || []);
@@ -556,18 +583,7 @@ async function runContentSchedule({
     && runtime.business_fill?.phase === 'rendering';
 
   if (regenerate && pendingBizCatTasks.length > 0 && !built.resumed) {
-    const wasTemplateDocReset = workspaceStore.resetBusinessTemplateFill();
-    workspaceStore.ensureBidTemplateBlank?.();
-    if (wasTemplateDocReset && !hasPendingRpTask && workspaceStore.readRulePageTables()) {
-      await renderBusinessTemplate({
-        workspaceStore,
-        credentialLibraryService,
-        openXmlHelperService,
-        fields: workspaceStore.readBidTemplateFields().fields || [],
-        runtimeFacts: runtime.runtimeFacts,
-        signal: taskControl?.signal,
-      });
-    }
+    workspaceStore.resetBusinessTemplateFill();
     runtime.business_fill = {
       phase: 'filling',
       status: 'running',
@@ -579,7 +595,6 @@ async function runContentSchedule({
       updated_at: nowIso(),
     };
   } else if (!regenerate && pendingBizCatTasks.length > 0 && !built.resumed) {
-    workspaceStore.ensureBidTemplateBlank?.();
     const scopedResetChapterIds = [...new Set(pendingBizCatTasks.flatMap(t => t.targetNodeIds || []))];
     const scopedOwnerRuleIds = mode === 'single-section'
       ? []
@@ -599,16 +614,13 @@ async function runContentSchedule({
       updated_at: nowIso(),
     };
   } else if (hasBizFlowOrCat && (built.resumed || isBizRenderRetry) && runtime.business_fill && runtime.business_fill.phase !== 'completed') {
-    workspaceStore.ensureBidTemplateBlank?.();
     runtime.business_fill = { ...runtime.business_fill, status: 'running', error: null, updated_at: nowIso() };
   }
 
   if (hasPendingRpTask && !built.resumed) {
     workspaceStore.resetRulePageTables();
-    workspaceStore.ensureBidTemplateBlank?.();
     runtime.rule_page = initialRulePageState();
   } else if (hasRpTask && built.resumed && runtime.rule_page && runtime.rule_page.phase !== 'completed') {
-    workspaceStore.ensureBidTemplateBlank?.();
     runtime.rule_page = { ...runtime.rule_page, status: 'running', error: null };
   }
 
@@ -902,6 +914,14 @@ async function runContentSchedule({
           reporter.checkpoint({ status: 'running' }, { contentGenerationRuntime: runtime }, { contentRuntime: runtime });
         };
 
+        const handleRulePageState = (rp) => {
+          runtime = { ...runtime, rule_page: rp, updated_at: nowIso() };
+          if (rp.phase === 'completed') {
+            reporter.appendLog(`规则和页码编制完成：${rp.table_count} 张表，${rp.row_count} 行。`);
+          }
+          reporter.checkpoint({ status: 'running' }, { contentGenerationRuntime: runtime }, { contentRuntime: runtime });
+        };
+
         const waitBusinessReview = () => taskControl.waitForBusinessFillReview({
           signal: loopSignal,
           onAutoAnswerAtChange: (autoAnswerAt) => {
@@ -940,6 +960,7 @@ async function runContentSchedule({
             signal: loopSignal,
             onActivity: ev => reporter.handleTaskActivity(task.label, ev),
             onBusinessFillState: handleBusinessFillState,
+            onRulePageState: handleRulePageState,
             waitForUserReview: async () => {
               const sub = await waitBusinessReview();
               task.status = 'running';
@@ -996,6 +1017,7 @@ async function runContentSchedule({
             signal: loopSignal,
             onActivity: ev => reporter.handleTaskActivity(task.label, ev),
             onBusinessFillState: handleBusinessFillState,
+            onRulePageState: handleRulePageState,
             onEnterWaitingReview: async () => {
               task.status = 'waiting_review';
               runtime = { ...runtime, updated_at: nowIso() };
@@ -1118,13 +1140,7 @@ async function runContentSchedule({
               reporter.appendLog(`原方案还原完成：已还原 ${assignments.length} 节，未归属区间 ${unassigned.length} 处，还原率 ${stats?.rate?.toFixed(1) ?? '—'}%。`);
             },
             onBusinessFillState: handleBusinessFillState,
-            onRulePageState: (rp) => {
-              runtime = { ...runtime, rule_page: rp, updated_at: nowIso() };
-              if (rp.phase === 'completed') {
-                reporter.appendLog(`规则和页码编制完成：${rp.table_count} 张表，${rp.row_count} 行。`);
-              }
-              reporter.checkpoint({ status: 'running' }, { contentGenerationRuntime: runtime }, { contentRuntime: runtime });
-            },
+            onRulePageState: handleRulePageState,
             onConsistencyState: (cs) => {
               reporter.contentStats.consistency_status = cs.status;
               reporter.contentStats.consistency_extract_completed = cs.extract_completed || 0;
@@ -1444,6 +1460,7 @@ module.exports = {
   RUNTIME_VERSION,
   CONTENT_GENERATION_PAUSED,
   isPauseError,
+  resolveMaxConcurrentAgents,
   buildExecutionPlan,
   runContentSchedule,
 };

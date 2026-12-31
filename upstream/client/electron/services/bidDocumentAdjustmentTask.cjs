@@ -16,7 +16,7 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
   const runSignal = AbortSignal.any([signal, controller.signal]);
   let task = checkpointTask({ stats: { adjustment: { origin: payload.origin, requirement: payload.requirement, section_ids: payload.sectionIds,
     failure_id: payload.failureId, export_options: payload.exportOptions, phase: 'preparing' } }, logs: ['正在准备投标文件 AI 调整'] }).task;
-  if (workspaceStore.hasBidTemplate()) workspaceStore.ensureBidTemplateBlank();
+  if (workspaceStore.hasAssembledBidTemplate?.()) workspaceStore.ensureBidTemplateBlank();
   const context = await buildAdjustmentContext({ app, workspaceStore, agentService });
   if (!context.plan.outlineData?.outline?.length) throw new Error('当前没有可调整的投标文件');
   const previous = agentService.loadPersistentTask(BID_DOCUMENT_ADJUSTMENT_KEY);
@@ -85,6 +85,15 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
           aiService,
           signal: runSignal,
           imageKinds,
+          getImageConfig: () => {
+            const isDarkBid = workspaceStore.loadTechnicalPlan().darkBidMode === 'dark';
+            return {
+              imageKinds,
+              imagePromptAppendix: isDarkBid ? '暗标纯黑白灰阶工程示意图，严禁出现任何彩色色值或企业名称徽标。' : '',
+              aiImagePromptAppendix: isDarkBid ? '纯黑白单色线条工程图，白底黑灰线条，严禁彩色与文字水印。' : '',
+              monochrome: isDarkBid,
+            };
+          },
           onActivity: activity,
           contentBodyDir: context.bodyDir,
           codingImageOptimization: context.plan.contentGenerationOptions?.codingImageOptimization === true,
@@ -107,7 +116,6 @@ async function runBidDocumentAdjustmentTask({ app, agentService, aiService, work
           if (payload.origin === 'export') {
             phase('verifying', '正在按原导出配置转换整本 Word');
             const snapshot = technicalPlanExport.prepare({ exportFormat: payload.exportOptions.exportFormat });
-            snapshot.export_template_scope = payload.exportOptions.exportTemplateScope;
             snapshot.unify_heading_numbering = payload.exportOptions.unifyHeadingNumbering;
             const issues = technicalPlanExport.inspect(snapshot);
             if (issues.length) {

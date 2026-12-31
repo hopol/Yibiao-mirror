@@ -89,6 +89,22 @@
   </tr>
   <tr>
     <td width="320" align="center" valign="middle">
+      <a href="https://s.markup.com.cn/a6api" target="_blank">
+        <img src="./assets/readme/sponsors/a6api.webp" width="300" alt="A6 Token Exchange" />
+      </a>
+    </td>
+    <td valign="middle">
+      <strong><a href="https://s.markup.com.cn/a6api">[AI Token Exchange · The Pinduoduo of Tokens]</a></strong><br />
+      🛒 <strong>10,000+ Providers Competing, One-Stop Price Comparison</strong><br />
+      GPT pricing as low as 0.01×. Smart routing automatically picks fast, cost-effective channels — access models across the network with a single API key.<br />
+      🛡 <strong>Authentic Channels, 10× Compensation for Counterfeits</strong><br />
+      Strict enforcement against diluted models, fakes, and inflated token counts — low prices without compromising quality.<br />
+      🎁 <strong><a href="https://s.markup.com.cn/a6api">Click Here - 10 Million Free Tokens Daily</a></strong><br />
+      Auto-refreshed every day for daily use. Invite 1 friend to register and get another 10 million tokens that never expire!
+    </td>
+  </tr>
+  <tr>
+    <td width="320" align="center" valign="middle">
       <a href="https://www.qiniu.com/" target="_blank">
         <img src="./assets/readme/sponsors/qiniu-en.webp" width="300" alt="Qiniu Cloud" />
       </a>
@@ -115,6 +131,15 @@
     </td>
     <td valign="middle">
       Sichuan Lixiang Accounting Firm Co., Ltd., established Jan. 25, 1995. Services: audit reports; mergers, divisions and liquidations; final accounts and nonprofit audits; annual filings; capital verification; performance evaluation; tenure and exit audits; accounting advisory; forensic accounting; accounting, tax and management consulting; accounting training; tech project acceptance; and investment feasibility studies. Nationwide service! Tel/WeChat: 18782234757. Email: 18782234757@163.com. Website: <a href="https://s.markup.com.cn/sjbg">https://bidpower.cc.cd</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="320" align="center" valign="middle">
+      <img src="./assets/readme/sponsors/dxbs.webp" width="300" alt="Haili Bid Writing - Professional Bid Writing Service" />
+    </td>
+    <td valign="middle">
+      <strong>Professional Bid Writing Service</strong>: 15 years of bidding experience, proficient in end-to-end workflows for military procurement, State Grid, government procurement, e-bidding, and blind bids. Rush orders accepted with overnight turnaround to meet deadlines; written from an evaluator's perspective with three-tier review for strict quality control—guaranteeing both quality and on-time delivery for high scores with zero disqualification.<br />
+      📞 <strong>Tel</strong>: 15075282003 ｜ <strong>WeChat</strong>: m416563994 ｜ <strong>QQ</strong>: 404624070 
     </td>
   </tr>
 </table>
@@ -267,8 +292,7 @@ OpenBidKit_Yibiao/
 ├── openxmlhelper/         # .NET 10 Word / Open XML formatting & blind-bid helper
 ├── analytics/             # Cloudflare Worker online services & dashboard
 ├── sql/                   # Target workspace SQLite schema
-├── assets/                # README visual assets & Star History charts
-└── screenshots/           # Partner QR & media assets
+└── assets/                # README visual assets, partner media & Star History charts
 ```
 
 </details>
@@ -289,7 +313,7 @@ OpenBidKit_Yibiao/
   </tr>
   <tr>
     <td width="240" align="center" valign="middle">
-      <img src="./screenshots/dianbiaocha.webp" width="220" alt="DianBiaoCha WeChat Mini Program QR Code" />
+      <img src="./assets/readme/dianbiaocha.webp" width="220" alt="DianBiaoCha WeChat Mini Program QR Code" />
     </td>
     <td>
       <strong>DianBiaoCha</strong> is a permanently free WeChat mini program for searching State Grid tender information. Tender notices and contract award information are continuously updated and searchable by region, date, and keyword. View companies' awarded projects, number of lots won, award amounts, and rankings. Follow regions or companies to see new updates in your subscription feed, and share contract award records with a single tap. Scan the QR code with WeChat to get started.

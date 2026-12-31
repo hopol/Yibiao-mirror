@@ -4,6 +4,9 @@ const UNCLASSIFIED_CONTENT_MODE = 'unclassified';
 const CONTENT_MODE_LABELS = {
   'ai-generate': '通用AI生成',
   'template-fill': '通用模板填写',
+  'bid-letter': '投标书/投标函',
+  'policy-declaration': '政策类声明函',
+  'product-config-list': '投标产品配置清单',
   'priced-boq': '已标价工程量清单',
   'bid-opening-summary': '开标一览表',
   'itemized-pricing': '开标分项一览表',
@@ -14,7 +17,7 @@ const CONTENT_MODE_LABELS = {
   'manual-fill': '人工填写',
   [UNCLASSIFIED_CONTENT_MODE]: '待分类',
 };
-// Agent 目标分类枚举只允许 10 种正式分类，不包含待分类占位态。
+// Agent 目标分类枚举只允许 13 种正式分类，不包含待分类占位态。
 const CONTENT_MODES = Object.keys(CONTENT_MODE_LABELS).filter((mode) => mode !== UNCLASSIFIED_CONTENT_MODE);
 const HTML_BODY_CONTENT_MODES = new Set([
   'ai-generate',
@@ -25,6 +28,9 @@ const HTML_BODY_CONTENT_MODES = new Set([
 ]);
 // 模板优先·双模态商务专项分类：有有效招标 Word 原表时走商务模版填空，无原表（PDF/无样表/纯空标题壳）时走受限 HTML 自拟管线。
 const ADAPTIVE_BUSINESS_CONTENT_MODES = new Set([
+  'bid-letter',
+  'policy-declaration',
+  'product-config-list',
   'energy-eco-list',
 ]);
 // 需要从招标 Word / Markdown 原文中无损提取原表二维网格供参考的分类集合。
@@ -33,6 +39,9 @@ const APPENDIX_SPEC_CONTENT_MODES = new Set([
   'priced-boq',
   'bid-opening-summary',
   'itemized-pricing',
+  'bid-letter',
+  'policy-declaration',
+  'product-config-list',
   'energy-eco-list',
 ]);
 const NODE_ID_PATTERN = '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
@@ -68,7 +77,7 @@ function isEffectiveHtmlBodyLeaf(item, activeBusinessChapterIds = null) {
   return false;
 }
 
-// 提取当前有效商务模版章节 ID 列表：对双模态商务专项，仅在模版中确有该提取章节且包含至少 1 个归属字段时才计入（排除仅有标题无表单的空壳章）。
+// 提取当前有效商务模版章节 ID 列表：对双模态商务专项，按预扫描客观测量的 has_body_content 判定是否具备实质表单（排除仅有标题无表单的空壳章）。
 function collectActiveBidTemplateChapterIds(templatePayload, outline = []) {
   const chapters = (templatePayload?.chapters || []).filter((chapter) => chapter?.id && !chapter.generated);
   if (!chapters.length) return [];
@@ -79,6 +88,9 @@ function collectActiveBidTemplateChapterIds(templatePayload, outline = []) {
       const mode = leafModeById.get(chapter.id);
       if (mode === 'directory-generate' || HTML_BODY_CONTENT_MODES.has(mode)) return false;
       if (!ADAPTIVE_BUSINESS_CONTENT_MODES.has(mode)) return true;
+      if (typeof chapter.has_body_content === 'boolean') {
+        return chapter.has_body_content;
+      }
       return fields.some((field) => (field.chapter_id
         ? field.chapter_id === chapter.id
         : (field.section === chapter.title || String(field.section || '').startsWith(`${chapter.title} / `))));
@@ -86,12 +98,36 @@ function collectActiveBidTemplateChapterIds(templatePayload, outline = []) {
     .map((chapter) => chapter.id);
 }
 
+// 判断节点是否为目录生成叶子。
+function isDirectoryGenerateLeaf(item) {
+  return Boolean(item && !item.children?.length && item.content_mode === 'directory-generate');
+}
+
 // 编号只反映当前树的位置，绝不修改节点身份。
+// 顶层存在一级目录生成节点时，该节点及其之前的一级节点（含子树）作为前置页不编号，后续正文从 1 起编；目录生成叶子自身始终不编号。
 function numberOutline(items, prefix = '') {
-  return (items || []).map((item, index) => {
-    const number = prefix ? `${prefix}.${index + 1}` : String(index + 1);
-    return { ...item, number, ...(item.children?.length ? { children: numberOutline(item.children, number) } : {}) };
-  });
+  const list = items || [];
+  const tocTopIndex = prefix ? -1 : list.findIndex((item) => isDirectoryGenerateLeaf(item));
+
+  function assign(nodes, parentPrefix, isFrontSubtree) {
+    let seq = 0;
+    return (nodes || []).map((item, index) => {
+      const isFront = isFrontSubtree || (!parentPrefix && tocTopIndex >= 0 && index <= tocTopIndex);
+      const skipNumber = isFront || isDirectoryGenerateLeaf(item);
+      let number = '';
+      if (!skipNumber) {
+        seq += 1;
+        number = parentPrefix ? `${parentPrefix}.${seq}` : String(seq);
+      }
+      return {
+        ...item,
+        number,
+        ...(item.children?.length ? { children: assign(item.children, number, isFront) } : {}),
+      };
+    });
+  }
+
+  return assign(list, prefix, false);
 }
 
 // 收集当前目录身份，用于接受下一阶段 Agent 输出。
@@ -179,7 +215,12 @@ function buildOutlineInput(outline) {
     for (const item of items || []) {
       const mode = item.children?.length ? '' : `（${CONTENT_MODE_LABELS[item.content_mode] || item.content_mode}）`;
       const description = String(item.description ?? '').trim();
-      lines.push(`${'  '.repeat(depth)}- ${item.number} ${item.title}${mode}${description ? `：${description}` : ''}`);
+      const label = item.number
+        ? `${item.number} ${item.title}`
+        : isDirectoryGenerateLeaf(item)
+          ? item.title
+          : `${item.title}（前置页，不编号）`;
+      lines.push(`${'  '.repeat(depth)}- ${label}${mode}${description ? `：${description}` : ''}`);
       visit(item.children, depth + 1);
     }
   };

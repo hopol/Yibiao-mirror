@@ -121,6 +121,10 @@ static class ExtractChaptersAction
                     return (Match: match, Range: ExtendRange(blocks, match.Range ?? GetRange(blocks, hit.BlockIndex, otherStarts), otherStarts));
                 }).ToList();
                 var kept = KeepSelectedBlocks(session, ranges);
+                var sourceSections = session.ToDictionary(
+                    item => item.Key,
+                    item => BuildBlockSections(item.Value.Blocks),
+                    StringComparer.OrdinalIgnoreCase);
 
                 foreach (var (match, range) in ranges)
                 {
@@ -150,6 +154,7 @@ static class ExtractChaptersAction
                         Title = match.Chapter.Title,
                         AutoFill = match.Chapter.AutoFill ?? true,
                         RulePage = match.Chapter.RulePage == true ? true : null,
+                        Orientation = ResolveChapterOrientation(range, sourceSections[hit.SourcePath]),
                         StartBlock = startBlock,
                         EndBlock = destBody.ChildElements.Count,
                     });
@@ -373,6 +378,39 @@ static class ExtractChaptersAction
         return result;
     }
 
+    /// <summary>按 OOXML 分节规则把原文档每个顶层块映射到所属的 SectionProperties（当前块或其后遇到的第一个分节属性）。</summary>
+    static Wp.SectionProperties?[] BuildBlockSections(IReadOnlyList<BlockInfo> blocks)
+    {
+        var sections = new Wp.SectionProperties?[blocks.Count];
+        Wp.SectionProperties? current = null;
+        for (var index = blocks.Count - 1; index >= 0; index -= 1)
+        {
+            var element = blocks[index].Element;
+            if (element is Wp.SectionProperties bodySect)
+            {
+                current = bodySect;
+            }
+            else if (element is Wp.Paragraph paragraph && paragraph.ParagraphProperties?.SectionProperties is { } paraSect)
+            {
+                current = paraSect;
+            }
+            sections[index] = current;
+        }
+        return sections;
+    }
+
+    /// <summary>根据章内实质内容块所属的源分节判定本章原始纸张方向；含横向内容即记为 landscape。</summary>
+    static string ResolveChapterOrientation(IReadOnlyList<BlockInfo> range, Wp.SectionProperties?[] blockSections)
+    {
+        var candidates = range.Where(block => block.Kind == "table" || !block.IsLayoutOnly).ToList();
+        if (candidates.Count == 0) candidates = range.ToList();
+        var landscape = candidates.Any(block =>
+            block.BlockIndex >= 0
+            && block.BlockIndex < blockSections.Length
+            && BusinessTemplateMerger.IsLandscape(blockSections[block.BlockIndex]));
+        return landscape ? "landscape" : "portrait";
+    }
+
     /// <summary>取出保留下来的块；中间分节改为分页符，避免打乱整份模版只保留一个节。同一块被取用两次时第二次用克隆。</summary>
     static OpenXmlElement TakeLayoutBlock(BlockInfo block, KeptBlocks kept)
     {
@@ -417,6 +455,7 @@ static class ExtractChaptersAction
         paragraph.AppendChild(new Wp.Run(new Wp.Break { Type = Wp.BreakValues.Page }));
     }
 
+    /// <summary>计算段落与目标标题的匹配分（精确匹配严格高于去空格匹配，兼顾中文拉宽字距插空格写法如“投 标 文 件”）。</summary>
     internal static int ScoreTitle(string title, BlockInfo block)
     {
         var expected = WordWorkspace.Normalize(title);
@@ -428,16 +467,35 @@ static class ExtractChaptersAction
             return 0;
         }
 
+        var expectedCompact = Regex.Replace(expected, @"\s+", "");
+        var expectedCoreCompact = Regex.Replace(expectedCore, @"\s+", "");
+        var actualCompact = Regex.Replace(actual, @"\s+", "");
+        var actualCoreCompact = Regex.Replace(actualCore, @"\s+", "");
+
         var score = 0;
         if (actual == expected || actualCore == expected || actual == expectedCore || actualCore == expectedCore)
         {
             score = 100;
         }
+        else if (actualCompact == expectedCompact
+            || (expectedCoreCompact.Length > 0 && (actualCompact == expectedCoreCompact || actualCoreCompact == expectedCoreCompact))
+            || (actualCoreCompact.Length > 0 && actualCoreCompact == expectedCompact))
+        {
+            score = 95;
+        }
         else if (expectedCore.Length >= 4 && actualCore.Contains(expectedCore, StringComparison.Ordinal))
         {
             score = 70;
         }
+        else if (expectedCoreCompact.Length >= 4 && actualCoreCompact.Contains(expectedCoreCompact, StringComparison.Ordinal))
+        {
+            score = 68;
+        }
         else if (actualCore.Length >= 4 && expectedCore.Contains(actualCore, StringComparison.Ordinal))
+        {
+            score = 62;
+        }
+        else if (actualCoreCompact.Length >= 4 && expectedCoreCompact.Contains(actualCoreCompact, StringComparison.Ordinal))
         {
             score = 60;
         }

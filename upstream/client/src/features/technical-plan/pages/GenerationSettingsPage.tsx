@@ -2,7 +2,7 @@ import * as Dialog from '@radix-ui/react-dialog';
 import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
 import { AppDialog, AppSwitch, isLibreOfficeRequiredMessage, UploadEmpty, UploadFilePill, UploadRow, useDocumentParseNotice, useToast } from '../../../shared/ui';
 import type { ImageModelStatus, OutlineExpansionMode, OutlineMode, OutlineWordControlOptions } from '../../../shared/types';
-import type { ExportTemplateRecord, ExportTemplateScope } from '../../../shared/types/exportFormat';
+import type { ExportTemplateRecord } from '../../../shared/types/exportFormat';
 import type { KnowledgeBaseIndex, KnowledgeDocument } from '../../knowledge-base/types';
 import type { ContentGenerationOptions, ContentImageQuantity, ContentIllustrationKind, ContentTableRequirement, GlobalFactsMode, TechnicalPlanOriginalPlanFile, TechnicalPlanPricedBoqFile, TechnicalPlanState } from '../types';
 import { normalizeContentGenerationOptions } from '../contentGenerationOptions';
@@ -30,7 +30,6 @@ interface GenerationSettingsPageProps {
   referenceKnowledgeDocumentIds: string[];
   globalFactsMode: GlobalFactsMode;
   exportTemplateId: string;
-  exportTemplateScope: ExportTemplateScope;
   unifyHeadingNumbering: boolean;
   exportTemplates: ExportTemplateRecord[];
   exportTemplatesLoading: boolean;
@@ -47,7 +46,6 @@ interface GenerationSettingsPageProps {
   onReferenceKnowledgeDocumentIdsChange: (documentIds: string[]) => Promise<void>;
   onGlobalFactsModeChange: (globalFactsMode: GlobalFactsMode) => Promise<void>;
   onExportTemplateIdChange: (templateId: string) => Promise<void>;
-  onExportTemplateScopeChange: (scope: ExportTemplateScope) => Promise<void>;
   onUnifyHeadingNumberingChange: (enabled: boolean) => Promise<void>;
   onCreateExportTemplate?: () => void;
   onContentGenerationOptionsChange: (options: ContentGenerationOptions) => Promise<void>;
@@ -251,7 +249,6 @@ function GenerationSettingsPage({
   referenceKnowledgeDocumentIds,
   globalFactsMode,
   exportTemplateId,
-  exportTemplateScope,
   unifyHeadingNumbering,
   exportTemplates,
   exportTemplatesLoading,
@@ -268,7 +265,6 @@ function GenerationSettingsPage({
   onReferenceKnowledgeDocumentIdsChange,
   onGlobalFactsModeChange,
   onExportTemplateIdChange,
-  onExportTemplateScopeChange,
   onUnifyHeadingNumberingChange,
   onCreateExportTemplate,
   onContentGenerationOptionsChange,
@@ -290,7 +286,6 @@ function GenerationSettingsPage({
   const [globalFactsModeBusy, setGlobalFactsModeBusy] = useState(false);
   const [exportTemplateBusy, setExportTemplateBusy] = useState(false);
   const [defaultExportTemplateId, setDefaultExportTemplateId] = useState<string>();
-  const [exportTemplateScopeBusy, setExportTemplateScopeBusy] = useState(false);
   const [unifyHeadingNumberingBusy, setUnifyHeadingNumberingBusy] = useState(false);
   const [imageModelStatus, setImageModelStatus] = useState<ImageModelStatus>('untested');
   const [draftTableRequirement, setDraftTableRequirement] = useState<ContentTableRequirement>(() => (
@@ -355,15 +350,25 @@ function GenerationSettingsPage({
     setDraftKnowledgeDocumentIds(referenceKnowledgeDocumentIds);
   }, [referenceKnowledgeDocumentIds]);
 
+  // 读取生图状态与默认模板，并在官方账户登录/退出同步密钥后即时刷新生图可用状态。
   useEffect(() => {
     let cancelled = false;
-    window.yibiao?.config.load().then((config) => {
-      if (!cancelled) {
-        setImageModelStatus(config.image_model?.status || 'untested');
-        setDefaultExportTemplateId(config.technical_plan_default_export_template_id);
-      }
-    }).catch((error) => console.warn('读取用户配置失败', error));
-    return () => { cancelled = true; };
+    let revision = 0;
+    const syncConfig = () => {
+      const currentRevision = ++revision;
+      window.yibiao?.config.load().then((config) => {
+        if (!cancelled && currentRevision === revision) {
+          setImageModelStatus(config.image_model?.status || 'untested');
+          setDefaultExportTemplateId(config.technical_plan_default_export_template_id);
+        }
+      }).catch((error) => console.warn('读取用户配置失败', error));
+    };
+    const unsubscribe = window.yibiao?.officialAccount?.onStateChanged(() => { syncConfig(); });
+    syncConfig();
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -659,21 +664,7 @@ function GenerationSettingsPage({
     }
   };
 
-  // 范围与模板选择独立保存，任务运行期间也可修改，不改变已有生成结果。
-  const saveExportTemplateScope = async (scope: ExportTemplateScope) => {
-    if (scope === exportTemplateScope || exportTemplateScopeBusy) return;
-    try {
-      setExportTemplateScopeBusy(true);
-      await onExportTemplateScopeChange(scope);
-      showToast('保存成功', 'success');
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : '保存模板样式范围失败', 'error');
-    } finally {
-      setExportTemplateScopeBusy(false);
-    }
-  };
-
-  // 保存按模板统一标题序号开关，正文任务开始后仍可随时切换。
+  // 保存按模板统一章节标题开关，正文任务开始后仍可随时切换。
   const saveUnifyHeadingNumbering = async (enabled: boolean) => {
     if (enabled === unifyHeadingNumbering || unifyHeadingNumberingBusy) return;
     try {
@@ -681,7 +672,7 @@ function GenerationSettingsPage({
       await onUnifyHeadingNumberingChange(enabled);
       showToast('保存成功', 'success');
     } catch (error) {
-      showToast(error instanceof Error ? error.message : '保存标题序号设置失败', 'error');
+      showToast(error instanceof Error ? error.message : '保存统一章节标题设置失败', 'error');
     } finally {
       setUnifyHeadingNumberingBusy(false);
     }
@@ -1339,32 +1330,16 @@ function GenerationSettingsPage({
                 {!exportTemplatesLoading && !exportTemplates.length && <p className="generation-settings-export-template-status">暂无可用模板，请先新建并保存 Word 导出模板。</p>}
                 {!exportTemplatesLoading && exportTemplateId && !selectedExportTemplate && <p className="generation-settings-export-template-status is-error">原导出模板已被删除，请重新选择。</p>}
               </section>
-              <section className="generation-settings-export-template-section">
-                <div className="generation-settings-appearance-head">
-                  <strong id="generation-settings-export-template-scope-label">模板样式范围</strong>
-                </div>
-                <div className="generation-settings-export-template-control">
-                  <select
-                    value={exportTemplateScope}
-                    disabled={exportTemplateScopeBusy}
-                    onChange={(event) => void saveExportTemplateScope(event.target.value as ExportTemplateScope)}
-                    aria-labelledby="generation-settings-export-template-scope-label"
-                  >
-                    <option value="ai-only">仅技术方案（AI 生成目录）</option>
-                    <option value="document">整个文件</option>
-                  </select>
-                </div>
-              </section>
               <div className="content-generation-config-row">
                 <span>
-                  <strong>按模板统一标题序号</strong>
-                  <small className="generation-settings-warning-note">开启后按所选模板，统一标题风格；关闭则直接使用招标文件中的标题</small>
+                  <strong>按模板统一章节标题</strong>
+                  <small className="generation-settings-warning-note">开启后按所选模板统一全书章节标题样式与序号；关闭则保留招标原件章节标题</small>
                 </span>
                 <AppSwitch
                   checked={unifyHeadingNumbering}
                   disabled={unifyHeadingNumberingBusy}
                   onCheckedChange={(checked) => void saveUnifyHeadingNumbering(checked)}
-                  aria-label="按模板统一标题序号"
+                  aria-label="按模板统一章节标题"
                 />
               </div>
               <div className="content-generation-config-row">

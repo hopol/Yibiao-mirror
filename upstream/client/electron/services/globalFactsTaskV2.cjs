@@ -1,16 +1,126 @@
 const Ajv = require('ajv');
 const { buildBidSectionContextHint } = require('../utils/bidSectionContext.cjs');
 const { GLOBAL_FACTS_AGENT_TASK_KEY } = require('./globalFactsAgentV2Config.cjs');
-const {
-  formatBidAnalysisFactsForPrompt,
-  formatOutlineForPrompt,
-  loadKnowledgeItems,
-  normalizeGlobalFactsMode,
-  normalizeGlobalFactsResponse,
-  normalizeReferenceDocumentIds,
-  validateGlobalFactsResponse,
-} = require('./globalFactsTask.cjs');
 const { buildCredentialLibraryInput } = require('./materialCatalog.cjs');
+
+// 规范化全局事实不确定信息补全模式。
+function normalizeGlobalFactsMode(value) {
+  return value === 'omit' || value === 'placeholder' ? value : 'fabricate';
+}
+
+function singleLine(value) {
+  return String(value || '').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeFactId(value, index) {
+  const normalized = String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_\-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return normalized || `fact_${String(index + 1).padStart(3, '0')}`;
+}
+
+function ensureUniqueId(id, used) {
+  let nextId = id;
+  let suffix = 2;
+  while (used.has(nextId)) {
+    nextId = `${id}_${suffix}`;
+    suffix += 1;
+  }
+  used.add(nextId);
+  return nextId;
+}
+
+// 规范化通过 Schema 校验后的全局事实分组（去首尾空白并保证分组 ID 唯一）。
+function normalizeGlobalFactsResponse(value) {
+  const used = new Set();
+  const groups = (Array.isArray(value?.groups) ? value.groups : [])
+    .map((group, index) => {
+      const title = singleLine(group?.title);
+      const content = String(group?.content || '').trim();
+      if (!title || !content) return null;
+      const id = ensureUniqueId(normalizeFactId(group?.id || title, index), used);
+      return { id, title, content };
+    })
+    .filter(Boolean);
+  return { groups };
+}
+
+// 校验规范化后的全局事实分组非空且字段有效。
+function validateGlobalFactsResponse(value) {
+  if (!Array.isArray(value?.groups) || !value.groups.length) {
+    throw new Error('全局事实结果缺少有效的非空 groups');
+  }
+  value.groups.forEach((group, index) => {
+    if (!group.id || !group.title || !String(group.content || '').trim()) {
+      throw new Error(`全局事实第 ${index + 1} 项缺少有效 id、title 或 content`);
+    }
+  });
+}
+
+// 将目录树整理为供全局事实 Agent 阅读的缩进文本。
+function formatOutlineForPrompt(items, level = 1, lines = []) {
+  for (const item of items || []) {
+    const number = singleLine(item.number);
+    const title = singleLine(item?.title || '未命名章节');
+    const description = singleLine(item?.description || '');
+    const label = number ? `${number} ${title}` : title;
+    lines.push(`${'  '.repeat(Math.max(0, level - 1))}- ${label}${description ? `：${description}` : ''}`);
+    if (item?.children?.length) formatOutlineForPrompt(item.children, level + 1, lines);
+  }
+  return lines.join('\n');
+}
+
+// 提取去重后的参考知识库文档 ID 列表。
+function normalizeReferenceDocumentIds(storedPlan) {
+  const raw = storedPlan?.referenceKnowledgeDocumentIds || [];
+  return Array.isArray(raw) ? [...new Set(raw.map((id) => String(id || '').trim()).filter(Boolean))] : [];
+}
+
+// 读取选定的参考知识库完整条目列表。
+function loadKnowledgeItems(knowledgeBaseService, documentIds, log) {
+  if (!documentIds.length) {
+    log('未选择参考知识库，本次只基于招标文件解析结果和目录预设关键信息。', 12);
+    return [];
+  }
+  if (!knowledgeBaseService?.readReferences) {
+    log('未找到知识库读取服务，本次不使用知识库条目。', 12);
+    return [];
+  }
+  const items = [];
+  for (const reference of knowledgeBaseService.readReferences(documentIds) || []) {
+    const documentId = String(reference?.document?.id || '').trim();
+    for (const item of Array.isArray(reference?.items) ? reference.items : []) {
+      const title = singleLine(item?.title);
+      const content = String(item?.content || '').trim();
+      if (!title || !content) continue;
+      items.push({
+        id: `${documentId}::${singleLine(item?.id)}`,
+        title,
+        resume: singleLine(item?.resume),
+        content,
+      });
+    }
+  }
+  log(items.length ? `已读取 ${items.length} 条知识库完整条目。` : '未读取到可用知识库完整条目。', 14);
+  return items;
+}
+
+// 汇总已完成的招标文件关键信息解析结果。
+function formatBidAnalysisFactsForPrompt(storedPlan) {
+  const pick = (itemId, label) => {
+    const item = storedPlan?.bidAnalysisTasks?.[itemId];
+    const content = item?.status === 'success' ? String(item.content || '').trim() : '';
+    return content ? `## ${label}\n${content}` : '';
+  };
+  return [
+    pick('projectInfo', '项目信息'),
+    pick('partAInfo', '甲方信息'),
+    pick('deliveryAndServiceRequirements', '交货和服务要求'),
+    pick('responseFileRequirements', '响应文件要求'),
+  ].filter(Boolean).join('\n\n') || '未提供招标文件关键解析结果。';
+}
 
 const GLOBAL_FACTS_OUTPUT_FILE = 'global-facts.json';
 const CREDENTIAL_FACTS_FILE = '资信库.json';
@@ -240,6 +350,10 @@ function buildWorkPrinciples({ hasKnowledge, hasOriginalPlan, credentialSections
   principles.push(`${next}. 每条 content 只写简体中文短 bullet，回答“整本投标文件遇到这个事项时统一写什么”。不写分析过程、来源说明、风险提示、正文草稿，也不编造具体投标报价金额（全书投标总报价与单价由后续已标价清单核验与商务回填环节唯一确定）。${credentialSections.length ? `按下文规则从 ${CREDENTIAL_FACTS_FILE} 写入的投标人信息和项目人员属于核心统一事实。` : ''}`);
   next += 1;
   principles.push(`${next}. 期限与工期独立必出规则：凡招标文件中存在工期（总工期、施工周期、计划开竣工日期、合同履行期限）、交货期、服务期/运维期、质保期/缺陷责任期/保修期、投标有效期要求的，必须逐类独立输出，绝不得用保修期、缺陷责任期或运维期替代工期！只要招标文件有工期（或施工类合同履行期限）要求，必须明确写出总工期与计划开工日期、计划竣工日期口径；缺具体值时按“缺具体值时的写法”处理，严禁漏掉工期项。`);
+  next += 1;
+  principles.push(`${next}. 投标签署与授权代表全书统一口径：对照 投标文件目录.md${credentialSections.includes('员工') ? ` 与 ${CREDENTIAL_FACTS_FILE}` : ''} 明确全书唯一的“投标签署代表（投标人代表）姓名及真实职务”（同时写明法定代表人姓名）——若目录包含《法定代表人授权书 / 授权委托书》章节${credentialSections.includes('员工') ? `且 ${CREDENTIAL_FACTS_FILE} 有可用在职员工` : ''}，选定唯一一名授权委托代表并写明其真实职务（如项目经理），作为《投标书/投标函》《法定代表人授权书》《开标一览表》《开标分项一览表》及各商务表单落款统一采用的签署代表与职务；若目录不含授权委托书而由法定代表人直接签署，则明确投标签署代表为法定代表人（职务为法定代表人）；缺具体人员时按“缺具体值时的写法”处理，杜绝各表签署职务前后冲突。`);
+  next += 1;
+  principles.push(`${next}. 项目团队总人数与分岗定额算术闭合口径：凡建立项目实施、管理或运维团队配置大项，若同时给出团队总人数与各岗位（或各专业组）人数，必须严格保证“团队总人数 = 各岗位配备人数之和”（兼任不重复计入总人数的须明文标出），直接给出算术闭合的分岗定额。`);
   next += 1;
   principles.push(`${next}. 材料较长时，先结合章节结构分段检查，再用 grep 定位具体事实和关联条款。多份招标材料分别跟踪已处理范围，逐步整理事实大项；补充具体值时按主题读取相关材料。可用 node、jq 辅助合并条目和定位重复项，事实含义及冲突由你判断。`);
   if (hasKnowledge) {
